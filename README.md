@@ -36,7 +36,8 @@ list-prs  ->  review  ->  post
 
 1. `list-prs` picks PRs (newest first) that are review-requested to you or that you have reviewed before, whose author is
    on the team list, and that have not been handled at their latest commit. Status is `NEW` (never handled by you) or
-   `UPDATED` (new commits since your last review, post, or comment).
+   `UPDATED` (new commits since your last review, post, or comment). With `INCLUDE_UNREQUESTED=1` it also picks the open PRs of
+   every `TEAM_AUTHORS` login that nobody requested your review on.
 2. `review` creates a temporary worktree at the PR commit, copies configured local-only files (ignored by git, such as
    local skills), runs the AI with `prompt.md` plus the report template, and writes the result as JSON. It posts nothing. The AI follows
    the review skill as written: when the skill (or a skill it routes to, such as `pr-review-protocol`) calls for more than
@@ -195,7 +196,8 @@ average per review: input 682.0K, output 136.5K, cache-read 9.56M, est. 7.93 USD
 - **Inline marks in the body.** In the review modes each numbered item of the report's Findings list that is also an inline
   comment gets a ` 💬 inline` mark (matched by its `` `path:line` `` location), and a note under the Findings heading says how
   many findings are marked on their code lines and how many are only in the body. Findings outside the diff are listed at the
-  end as permalinks.
+  end as permalinks, under their own `### 📎 Outside the diff` heading (without it they would join the list above, such as
+  **Not reviewed**, and Markdown would space out that whole list).
 - **Replies to old threads** are only sent for threads that `fetch-context` saved for that commit (`<sha8>.threads.json`) and
   that the AI marked as fixed with evidence; an unknown thread id is ignored, so it can never abort a post. A failed reply is a
   warning, not an error.
@@ -405,6 +407,7 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 | `MIN_CONF` | `90` | Only findings with confidence >= this are posted |
 | `TEMPLATE` | `templates/pr-review-01.md` | Report format, relative to the tool folder |
 | `TEAM_AUTHORS` | per repo | GitHub logins (lowercase) whose PRs are reviewed; empty means all authors |
+| `INCLUDE_UNREQUESTED` | `0` | `1`: also queue the open PRs of every `TEAM_AUTHORS` login when nobody requested your review, for repos where review is not always requested. Needs `TEAM_AUTHORS`; costs one extra GitHub search per author. `MAX_PR` still caps what `rvw inbox` takes |
 | `REVIEW_SKILL` | per repo | Skill name, or a skill folder path relative to `TARGET` |
 | `LOCAL_INCLUDE` | per repo | Git-ignored local files copied into the review worktree |
 | `VERBOSE` | `0` | `1` shows the AI steps live |
@@ -425,7 +428,7 @@ files), then run `REPO_CFG=<name> rvw review <pr>` once before including it in `
 |---|---|
 | `no valid JSON result` | The AI did not write a result (asked a question, errored, or timed out). Read `data/out/<repo>/<pr>/<sha8>.log` |
 | `blocked: review may only read (...)` | The guard stopped a write attempt by the AI. Once or twice is normal; the review continues |
-| PR missing from `list-prs` | Handled at that commit (`data/state/<repo>/<pr>`, or your latest comment/review is at the head), author not in `TEAM_AUTHORS`, you have a pending review on it, or it is a draft PR |
+| PR missing from `list-prs` | Nobody requested your review and `INCLUDE_UNREQUESTED` is `0`, handled at that commit (`data/state/<repo>/<pr>`, or your latest comment/review is at the head), author not in `TEAM_AUTHORS`, you have a pending review on it, or it is a draft PR |
 | PR is `NEW` but you already commented | Only reviews, comments, and posts under your login count. Check with `gh api repos/OWNER/REPO/issues/<pr>/comments` |
 | Inline comments missing, findings in the body | The finding's line is outside the PR diff. A note `N temuan di luar diff` is printed when it happens |
 | Cannot discard a pending review in the UI | Delete it via the API: `gh api -X DELETE repos/OWNER/REPO/pulls/<pr>/reviews/<review-id>` (find the id with `gh api repos/OWNER/REPO/pulls/<pr>/reviews`) |
