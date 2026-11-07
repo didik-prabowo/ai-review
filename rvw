@@ -96,16 +96,70 @@ jobline() {   # one-line status for the border label (no parentheses: it is sent
 jobpanel() {   # live panel if the job belongs to PR $1; returns 0 when it replaces the whole preview (job running)
   [ "$(jobpr)" = "$1" ] && [ -f "$JOBS/kind" ] || return 1
   if job_running; then
-    printf '\033[33m%s\033[0m   \033[2m(x cancels)\033[0m\n\n' "$(jobline)"; tail -n 80 "$JOBS/log"; return 0
+    printf '\033[33m%s\033[0m   \033[2m(x cancels)\033[0m\n\n' "$(jobline)"
+    inbox_dashboard || tail -n 80 "$JOBS/log"; return 0
   fi
   [ -f "$JOBS/exit" ] || return 1
   printf '\033[2mlast job: %s — exit %s\033[0m\n' "$(cat "$JOBS/kind")" "$(cat "$JOBS/exit")"; tail -n 3 "$JOBS/log"; echo; return 1
+}
+inbox_summary() {   # table of the inbox run in $JOBS/log: the PRs it planned and where each one stands (returns 1 when the job is no inbox)
+  [ "$(cat "$JOBS/kind" 2>/dev/null)" = inbox ] && [ -s "$JOBS/log" ] || return 1
+  local alive=0; job_running && alive=1
+  grep -aE '^(plan \(|#[0-9]+ (NEW|UPDATED) @|#[0-9]+ retry \(|#[0-9]+ (draft|comment|approve|request-changes|plain): |#[0-9]+ skipped$|#[0-9]+ is being reviewed elsewhere|#[0-9]+ took [0-9]+s$|run stopped)' "$JOBS/log" |
+  awk -v alive="$alive" -v E=$'\033' '
+    function mmss(s) { return sprintf("%dm%02ds", s / 60, s % 60) }
+    /^plan \(/ { for (i = 2; i <= NF; i++) if ($i ~ /^#[0-9]+$/) { p = substr($i, 2); if (!(p in st)) { ord[n++] = p; st[p] = "waiting" } } next }
+    /^run stopped/ { stopped = 1; next }
+    { p = substr($1, 2); if (!(p in st)) { ord[n++] = p; st[p] = "waiting" } }
+    /^#[0-9]+ (NEW|UPDATED) @/ { st[p] = "running"; kind[p] = $2; next }
+    /^#[0-9]+ retry \(/ { rt[p] = $3; next }
+    /^#[0-9]+ (draft|comment|approve|request-changes|plain): / { st[p] = "done"; ev[p] = $2; sub(/:$/, "", ev[p]); nf[p] = $3; next }
+    /^#[0-9]+ skipped$/ { st[p] = "skipped"; next }
+    /^#[0-9]+ is being reviewed elsewhere/ { st[p] = "busy"; next }
+    /^#[0-9]+ took / { sec[p] = $3; sub(/s$/, "", sec[p]); next }
+    END {
+      for (i = 0; i < n; i++) { p = ord[i]; s = st[p]
+        if (!alive && s == "waiting") s = "notrun"; if (!alive && s == "running") s = "interrupted"
+        c[s]++; fin[p] = s }
+      line = sprintf("%d/%d done", c["done"], n)
+      if (c["running"]) line = line " · " c["running"] " running"
+      if (c["waiting"]) line = line " · " c["waiting"] " waiting"
+      if (c["skipped"] + c["interrupted"]) line = line " · " c["skipped"] + c["interrupted"] " failed"
+      if (c["busy"]) line = line " · " c["busy"] " busy elsewhere"
+      if (c["notrun"]) line = line " · " c["notrun"] " not run"
+      printf "%s[1mInbox run%s  %s%s\n", E, E "[0m", line, (alive ? "" : (stopped ? "  (stopped)" : "  (finished)"))
+      for (i = 0; i < n && i < 12; i++) { p = ord[i]; s = fin[p]; sym = "·"; col = "2"; txt = "waiting"
+        if (s == "done") { sym = "✓"; col = "32"; txt = ev[p] " · " nf[p] " finding" (nf[p] == 1 ? "" : "s"); if (p in sec) txt = txt " · " mmss(sec[p]) }
+        else if (s == "running") { sym = (p in rt ? "↻" : "⟳"); col = "33"; txt = "reviewing…" (p in rt ? " retry " rt[p] : "") }
+        else if (s == "skipped") { sym = "✗"; col = "31"; txt = "skipped (failed)"; if (p in sec) txt = txt " · " mmss(sec[p]) }
+        else if (s == "interrupted") { sym = "✗"; col = "31"; txt = "interrupted" }
+        else if (s == "busy") { sym = "⊘"; col = "2"; txt = "being reviewed elsewhere" }
+        else if (s == "notrun") { sym = "–"; col = "2"; txt = "not run" }
+        printf "  %s[%sm%s%s[0m #%-6s %s[2m%-8s%s[0m %s\n", E, col, sym, E, p, E, kind[p], E, txt }
+      if (n > 12) printf "  %s[2m… and %d more%s[0m\n", E, n - 12, E
+    }'
+}
+log_rule() {   # the heading between the run table and the log: a bold LOG label with a rule to the right edge, always one line
+  local w=${FZF_PREVIEW_COLUMNS:-100} n; n=$((w - 8)); [ "$n" -gt 0 ] || n=1
+  local bar=""; while [ "${#bar}" -lt "$n" ]; do bar="${bar}─"; done   # a bash loop: BSD sed mangles the multibyte rule character
+  printf '\033[2m───\033[0m \033[1;36mLOG\033[0m \033[2m%s\033[0m\n' "$bar"
+}
+inbox_hlines() {   # how many lines of the inbox view stay fixed on top (~N in the preview window): the table, a blank line and the log heading
+  echo $(($(inbox_summary | wc -l) + 2))
+}
+inbox_dashboard() {   # the run table, then the recent log. The preview window is told (~N in --focus) to keep the lines up to the log heading fixed,
+                      # follow the newest log line and let J/K scroll the log under that header
+  local tbl cols=${FZF_PREVIEW_COLUMNS:-100}
+  tbl="$(inbox_summary)" || return 1
+  printf '%s\n\n' "$tbl"; log_rule
+  tail -n 300 "$JOBS/log" | fold -s -w $((cols - 2))   # long lines wrap instead of being cut
 }
 joblog() {   # log of the running or last job, whatever PR is selected (v toggles it)
   printf '\033[2mjob log — press v to go back to the reports\033[0m\n'
   [ -f "$JOBS/kind" ] || { printf '\n  No job has run yet.\n'; return; }
   if job_running; then printf '\033[33m%s\033[0m\n\n' "$(jobline)"
   else printf '%s — exit %s\n\n' "$(cat "$JOBS/kind")" "$(cat "$JOBS/exit" 2>/dev/null || echo ?)"; fi
+  inbox_dashboard && return
   tail -n 150 "$JOBS/log"
 }
 history_rows() {   # posts of this repo grouped per PR (newest PR first) in the same 4-field format as the queue (4th = sha of the post):
@@ -167,9 +221,14 @@ tabs() {   # the list title: a tab bar. The active tab is a coloured pill (cyan 
   pill 3 History "${h:-0}" history 47 2
   echo "$out"
 }
+list_header() {   # the two fixed rows above every view (fzf --header-lines=2): a blank row, then the column titles. It cannot be selected or searched.
+                  # the blank row keeps the titles off the top border; the columns line up with the rows
+  printf '\t\t\n\t\033[1;36m%s\033[0m\t\n' "$1"
+}
 render() {   # the cached queue; the PR whose review or post is running gets a yellow ⟳, the others stay aligned
-  [ -f "$JOBS/view-history" ] && { history_rows; return; }                 # h toggles the posting-history view
-  [ -f "$JOBS/view-drafts" ] && { cat "$DRAFTS" 2>/dev/null; return; }   # p toggles the pending-drafts view
+  if [ -f "$JOBS/view-history" ]; then list_header "  PR       REVIEW"; history_rows; return; fi                 # h toggles the posting-history view
+  if [ -f "$JOBS/view-drafts" ]; then list_header "  PR       DRAFT"; cat "$DRAFTS" 2>/dev/null; return; fi   # p toggles the pending-drafts view
+  list_header "  PR      STATUS   OPENED            AUTHOR            TITLE"   # widths follow the row format in --list
   # a post (also one made by a running inbox) records "PR handled at this commit" in $STATE: drop those rows now, instead of waiting for
   # the next reload from GitHub; the same rule list-prs applies
   if [ -s "$CACHE" ]; then
@@ -180,7 +239,7 @@ render() {   # the cached queue; the PR whose review or post is running gets a y
   awk -F'\t' -v OFS='\t' -v run="$run" '{ $2 = (run != "" && $1 == run ? "\033[33m⟳\033[0m " : "  ") $2; print }' "$CACHE"
 }
 ticker() {   # background: keeps the border label current and re-evaluates the preview and markers when a job starts, ends or moves on
-  local last="" cur was=0 now act wp="" np lt="" tb
+  local last="" cur was=0 now act wp="" np lt="" tb sg lsig=""
   while kill -0 "$$" 2>/dev/null; do
     cur="$(jobline)"; if job_running; then now=1; else now=0; fi
     np=""; [ "$now" = 1 ] && np="$(jobpr)"
@@ -190,15 +249,18 @@ ticker() {   # background: keeps the border label current and re-evaluates the p
       act="${act:+$act+}transform($self --focus {1} {4})"
       # a finished post or inbox changes the queue (post marks the PR as handled): reload it, the cursor stays on its PR
       case "$(cat "$JOBS/kind" 2>/dev/null)" in
-        post*|submit*|inbox) if [ "$now" = 0 ]; then act="$act+reload-sync($self --reload)"; else act="$act+reload-sync($self --render)"; fi ;;
-        *) act="$act+reload-sync($self --render)" ;;
+        post*|submit*|inbox) if [ "$now" = 0 ]; then act="$act+reload($self --reload)"; else act="$act+reload($self --render)"; fi ;;
+        *) act="$act+reload($self --render)" ;;
       esac
     fi
     # a job seen running that has just failed (not done, not cancelled): show why, once per job. It goes out as its own request after
-    # the main action: fzf drops whatever follows a reload-sync in the same chain
+    # the main action: it must not be chained after a reload
     fail=0
     if [ "$was" = 1 ] && [ "$now" = 0 ] && [ -f "$JOBS/exit" ]; then
       case "$(cat "$JOBS/exit")" in 0|cancelled) ;; *) [ "$(cat "$JOBS/failure-shown" 2>/dev/null)" = "$(cat "$JOBS/start")" ] || fail=1 ;; esac
+    fi
+    if [ "$now" = 1 ] && [ "$(cat "$JOBS/kind" 2>/dev/null)" = inbox ]; then   # the run table is the fixed header of the inbox view: reload it when it changed
+      sg="$(inbox_summary | cksum)"; [ "$sg" = "$lsig" ] || { lsig=$sg; act="${act:+$act+}transform($self --focus {1} {4})"; }
     fi
     tb="$(tabs)"; [ "$tb" != "$lt" ] && act="${act:+$act+}change-list-label( $tb )"
     if [ -n "$act" ] && curl -s -m 2 -XPOST "127.0.0.1:$1" -d "$act" >/dev/null 2>&1; then
@@ -334,7 +396,7 @@ inbox_form() {   # one centred form with two dropdowns (post mode, max PRs) and 
 case "${1:-}" in
   --list)   # <pr>\t<coloured line>\t<raw list-prs line>; the cache is replaced only when list-prs succeeds
     raw="$("$CMD/list-prs")" || exit 1
-    if [ -z "$raw" ]; then : >"$CACHE"; exit 0; fi
+    if [ -z "$raw" ]; then : >"$CACHE"; render; exit 0; fi
     awk '{ t=$0; sub(/^([^ ]+ ){6}/, "", t); o=$6; gsub("_", " ", o); c = ($3=="NEW") ? "32" : "33"
            printf "%s\t\033[1m#%-6s\033[0m \033[%sm%-8s\033[0m %s  \033[2m@%-16s\033[0m %s\t%s\n", $1, $1, c, $3, o, $5, t, $0 }' <<<"$raw" >"$CACHE.tmp"
     mv "$CACHE.tmp" "$CACHE"; render; exit ;;
@@ -346,10 +408,19 @@ case "${1:-}" in
   --focus)   # prints the fzf actions that pick the preview for PR $2, and for its post $3 when a history row gives one (called by transform on focus and on job start/end)
     pr=${2:-} sha=${3:-}
     if [ "$pr" = - ]; then exit; fi   # the column-title row is not a PR: the guard in the focus bind already stepped past it
-    if [ -f "$JOBS/viewlog" ] || { job_running && [ "$(jobpr)" = "$pr" ]; }; then
-      echo "change-preview-label( JOB LOG: newest line, K scrolls up, v returns to the report )+change-preview-window(follow)+change-preview($self --live)"
+    if [ "$(cat "$JOBS/kind" 2>/dev/null)" = inbox ] && { [ -f "$JOBS/viewlog" ] || job_running; }; then
+      # an inbox is shown as a dashboard that the ticker refreshes, not as the raw stream. For the PR under review and in the log view the table stays fixed
+      # on top (fzf keeps ~N lines as a header) while the log under it follows the newest line and scrolls with J/K; any other PR gets the plain preview
+      if [ -f "$JOBS/viewlog" ] || { job_running && [ "$(jobpr)" = "$pr" ]; }; then
+        if [ -f "$JOBS/viewlog" ]; then lbl="INBOX RUN: K scrolls the log, v returns to the report"; else lbl="inbox run: K scrolls the log"; fi
+        echo "change-preview-label( $lbl )+change-preview-window(follow,~$(inbox_hlines))+change-preview($self --live)"
+      else
+        echo "change-preview-label( report )+change-preview-window(nofollow,~0)+change-preview($self --preview $pr $sha)"
+      fi
+    elif [ -f "$JOBS/viewlog" ] || { job_running && [ "$(jobpr)" = "$pr" ]; }; then
+      echo "change-preview-label( JOB LOG: newest line, K scrolls up, v returns to the report )+change-preview-window(follow,~0)+change-preview($self --live)"
     else
-      echo "change-preview-label( report )+change-preview-window(nofollow)+change-preview($self --preview $pr $sha)"
+      echo "change-preview-label( report )+change-preview-window(nofollow,~0)+change-preview($self --preview $pr $sha)"
     fi
     exit ;;
 
@@ -366,7 +437,7 @@ case "${1:-}" in
     fi
     printf '\033[1mPR #%s\033[0m\n' "$pr"
     jobpanel "$pr" && exit
-    if job_running && [ "$(cat "$JOBS/kind")" = inbox ]; then printf '\033[2m  inbox is running: v shows its log\033[0m\n'; fi
+    if job_running && [ "$(cat "$JOBS/kind")" = inbox ]; then inbox_summary; printf '\033[2m  v shows the log\033[0m\n\n'; fi
     f=""; [ -z "$sha" ] || [ ! -f "$OUT/$pr/$sha.json" ] || f="$OUT/$pr/$sha.json"
     [ -n "$f" ] || f="$(latest "$pr")"
     res8=""; [ -n "$f" ] && res8="$(basename "$f" .json)"
@@ -382,7 +453,11 @@ case "${1:-}" in
     exit ;;
 
   --live)   # streaming preview: job status + tail -f of its log; ends when the job ends (fzf follows the output)
-    printf '\033[33m%s\033[0m   \033[2m(x cancels · v toggles the log view)\033[0m\n\n' "$(jobline)"
+    if [ "$(cat "$JOBS/kind" 2>/dev/null)" = inbox ] && [ -s "$JOBS/log" ]; then   # an inbox: the run table is the fixed header (~N, see --focus), the log streams under it
+      printf '%s\n\n' "$(inbox_summary)"; log_rule
+    else
+      printf '\033[33m%s\033[0m   \033[2m(x cancels · v toggles the log view)\033[0m\n\n' "$(jobline)"
+    fi
     if ! job_running; then tail -n 200 "$JOBS/log" 2>/dev/null; exit; fi
     tail -n 200 -f "$JOBS/log" & tp=$!
     trap 'kill $tp 2>/dev/null' EXIT TERM
@@ -405,11 +480,11 @@ Only one job runs at a time.
 
 Check your connection and 'gh auth status', then try again."
       fi
-      setview "$1"; echo "change-list-label( $(tabs) )+reload-sync($self --render)"
+      setview "$1"; echo "change-list-label( $(tabs) )+reload($self --render)"
     }
     case "$k" in
       r) job_running && busy
-         echo "execute-silent($self --do review $pr)+transform($self --focus $pr)+reload-sync($self --render)" ;;
+         echo "execute-silent($self --do review $pr)+transform($self --focus $pr)+reload($self --render)" ;;
       d) f="$(latest "$pr")"; res8=""; [ -n "$f" ] && res8="$(basename "$f" .json)"
          head8="$(awk -F'\t' -v p="$pr" '$1==p{split($3,a," "); print substr(a[2],1,8)}' "$CACHE")"
          now=0; if job_running; then [ "$(jobpr)" != "$pr" ] || busy; now=1; fi   # a job on another PR does not block a post
@@ -429,10 +504,10 @@ $(poststatus "$pr" "$res8" "$head8" | sed -n 2p)
 Posting it again would add a duplicate.
   enter  open the action screen if you really want to"
          fi
-         if [ "$now" = 1 ]; then echo "execute($self --do now $pr draft)+transform($self --focus $pr)+reload-sync($self --render)"
-         else echo "execute-silent($self --do draft $pr)+transform($self --focus $pr)+reload-sync($self --render)"; fi ;;
+         if [ "$now" = 1 ]; then echo "execute($self --do now $pr draft)+transform($self --focus $pr)+reload($self --render)"
+         else echo "execute-silent($self --do draft $pr)+transform($self --focus $pr)+reload($self --render)"; fi ;;
       x) job_running || refuse "no job is running" Info "No job is running, so there is nothing to cancel."
-         echo "execute-silent($self --do cancel)+transform($self --focus $pr)+reload-sync($self --render)" ;;
+         echo "execute-silent($self --do cancel)+transform($self --focus $pr)+reload($self --render)" ;;
       i) job_running && busy
          echo "execute($self --confirm inbox)+transform($self --focus $pr)" ;;
       1) goto queue ;;
@@ -455,15 +530,15 @@ Posting it again would add a duplicate.
                 drafts) refresh_drafts || refuse "could not read the drafts from GitHub" Error "Could not read your pending drafts from GitHub.
 
 Check your connection and 'gh auth status', then press R again."
-                        echo "change-list-label( $(tabs) )+reload-sync($self --render)" ;;
-                history) echo "change-list-label( $(tabs) )+reload-sync($self --render)" ;;
-                *) echo "reload-sync($self --list)" ;;   # the ticker refreshes the tab title with the new count
+                        echo "change-list-label( $(tabs) )+reload($self --render)" ;;
+                history) echo "change-list-label( $(tabs) )+reload($self --render)" ;;
+                *) echo "reload($self --list)" ;;   # the ticker refreshes the tab title with the new count
               esac ;;
       enter) case "$(curview)" in
                drafts) { job_running && [ "$(jobpr)" = "$pr" ]; } && busy   # another PR's job does not block it
-                       echo "execute($self --draft-menu $pr)+transform($self --focus $pr)+reload-sync($self --render)" ;;
+                       echo "execute($self --draft-menu $pr)+transform($self --focus $pr)+reload($self --render)" ;;
                history) echo "execute-silent($self --do open $pr)" ;;   # a history row: open its PR
-               *) echo "execute($self --act $pr)+transform($self --focus $pr)+reload-sync($self --render)" ;;
+               *) echo "execute($self --act $pr)+transform($self --focus $pr)+reload($self --render)" ;;
              esac ;;
     esac
     exit ;;
@@ -672,13 +747,13 @@ trap 'kill $tpid 2>/dev/null' EXIT
 # --no-height: take over the whole screen (alternate screen, like vim/k9s) even if FZF_DEFAULT_OPTS sets --height
 # --header-first: shortcuts on top, then the search box, then the PR list
 # k9s style: starts in command mode (letters = actions); "/" opens the search box, esc goes back
-fzf --no-height --ansi --no-sort --no-input --disabled --layout=reverse --style=full:rounded --header-first --delimiter=$'\t' --with-nth=2 --gutter ' ' --pointer ' ' \
+fzf --no-height --ansi --no-sort --no-input --disabled --layout=reverse --style=full:rounded --header-border=none --header-first --header-lines=2 --header-lines-border=inline --delimiter=$'\t' --with-nth=2 --gutter ' ' --pointer ' ' \
     --track --id-nth=1 \
     --border-label=" ai-review · $REPO_CFG " --list-label=" $(tabs) " --preview-label=" report " --input-label=" search " \
     --color 'border:cyan,label:cyan:bold,header:white,header-border:blue,list-border:blue,preview-border:blue,input-border:yellow,pointer:yellow,hl:yellow,hl+:yellow,bg+:94,fg+:white:bold,info:dim' \
-    --header "$header" --ghost "search PRs…" --listen "127.0.0.1:$port" \
+    --header "$header"$'\n ' --ghost "search PRs…" --listen "127.0.0.1:$port" \
     --preview "$self --preview {1} {4}" --preview-window 'right,50%,wrap,<48(down,35%,wrap)' \
-    --bind "start:reload-sync($self --render)+reload-sync($self --reload)" \
+    --bind "start:reload($self --render)+reload($self --reload)" \
     --bind "ctrl-r:transform($self --key reload {1})" \
     --bind "R:transform($self --key reload {1})" \
     --bind "enter:transform($self --key enter {1})" \
@@ -703,4 +778,4 @@ fzf --no-height --ansi --no-sort --no-input --disabled --layout=reverse --style=
     --bind "/:show-input+enable-search+unbind($keys)" \
     --bind "esc:transform($self --key esc {1})" \
     --bind "J:preview-half-page-down,K:preview-half-page-up" \
-    --bind 'ctrl-/:toggle-preview' <"$CACHE"
+    --bind 'ctrl-/:toggle-preview' < <(render)

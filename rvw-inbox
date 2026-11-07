@@ -25,7 +25,11 @@ echo "== $REPO_CFG ($REPO) =="
 find "$OUT" -name '*.log' -mtime +"$LOG_DAYS" -delete   # raw logs are large (tens of MB); the .json results stay
 
 fails=0; streak=()
+# the PRs this run will take, announced up front (the TUI shows them as an inbox run table)
+plan="$("$DIR/list-prs" | head -n "$MAX_PR")" || plan=""
+echo "plan ($(sed '/^$/d' <<<"$plan" | wc -l | tr -d ' ')): $(sed '/^$/d' <<<"$plan" | awk '{printf "#%s ", $1}')"
 while read -r pr sha status base author opened title; do
+  t0=$SECONDS
   echo "#$pr $status @$author (opened ${opened/_/ }) — $title — review running…"
   ok=0 busy=0   # finish this PR first: repeat the review (with a pause) before moving on to the next PR
   for try in $(seq 1 "$MAX_TRIES"); do
@@ -34,14 +38,14 @@ while read -r pr sha status base author opened title; do
     [ "$rc" -eq 0 ] && { ok=1; break; }
     [ "$rc" -eq 75 ] && { busy=1; break; }   # being reviewed by another process: skip, no failure counted
   done
-  if [ "$busy" = 1 ]; then echo "#$pr is being reviewed elsewhere, skipped"; continue; fi
+  if [ "$busy" = 1 ]; then echo "#$pr is being reviewed elsewhere, skipped"; echo "#$pr took $((SECONDS - t0))s"; continue; fi
   if [ "$ok" = 1 ] && "$DIR/post" -e "${POST_EVENT:-draft}" "$pr" "$sha"; then
-    fails=0; streak=(); rm -f "$STATE/$pr.fails"
+    fails=0; streak=(); rm -f "$STATE/$pr.fails"; echo "#$pr took $((SECONDS - t0))s"
   else
-    echo "#$pr skipped"; fails=$((fails+1)); streak+=("$pr $sha"); failbump "$pr" "$sha" 1
+    echo "#$pr skipped"; echo "#$pr took $((SECONDS - t0))s"; fails=$((fails+1)); streak+=("$pr $sha"); failbump "$pr" "$sha" 1
     if [ "$fails" -ge 2 ]; then   # 2 consecutive failures = probably the AI gateway is down, not the PR's fault
       for x in "${streak[@]}"; do read -r p s <<<"$x"; failbump "$p" "$s" -1; done   # batalkan hitungannya
       echo "run stopped: 2 consecutive failures"; exit 2
     fi
   fi
-done < <("$DIR/list-prs" | head -n "$MAX_PR")
+done < <(printf '%s\n' "$plan" | sed '/^$/d')

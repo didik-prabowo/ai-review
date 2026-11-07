@@ -338,6 +338,26 @@ reviewed commit, it is mergeable and CI is green; otherwise comment. The same ac
 also while a long inbox is still running (the list is not reloaded from GitHub until the job ends, so this is applied to the
 cached list). If the author pushes a new commit, the PR comes back as `UPDATED`.
 
+**Inbox run table.** While an inbox is running, the preview of every PR starts with a table of that run:
+
+```
+Inbox run  1/4 done · 1 running · 2 waiting
+  ✓ #2001   NEW      draft · 2 findings · 4m12s
+  ⟳ #2002   UPDATED  reviewing…
+  · #2003            waiting
+  · #2004            waiting
+```
+
+For the PR being reviewed, and in the job log view (`v`), the table is a fixed header and the job log streams under it: it follows the newest line,
+and `K`/`J` scroll it (the header stays; scrolling up stops the following until you scroll back down). The table is reloaded by itself when a PR
+starts or ends, which restarts the log view at its end. After the run ends the table stays in the `v` view, marked finished or stopped. Other jobs (a single
+review or post) keep the plain `tail -f` stream.
+
+`rvw-inbox` announces the PRs it will take (`plan (4): #2001 #2002 ...`) and writes `#N took Ns` after each one; the table is read from that
+log. A PR is `✓` (posted, with the mode and the number of findings), `⟳` reviewing (`↻` on a retry), `·` waiting, `✗` skipped after failing,
+`⊘` being reviewed elsewhere, or `–` not run (the run stopped after two failures in a row). Logs of runs made before this existed have no plan, so
+their table only lists the PRs that were started.
+
 **Running marker.** The PR whose review or post is running has a yellow `⟳` in front of its row in the queue (the other rows
 stay aligned). For the inbox it is the PR being reviewed right now, read from the inbox log, and it moves on to the next PR as
 the inbox does; with the cursor on that PR the preview shows the live log, on other PRs it shows their reports; it appears within a second of starting the job and disappears when the job ends. The title shows the elapsed
