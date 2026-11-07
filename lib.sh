@@ -44,14 +44,24 @@ prbase() {   # <pr> [commit of my last review, "-" if none] [time of my last com
 
 # auto_event <pr> <sha> <result.json>: sets $event (approve|comment) and $why (empty when approving).
 # approve only if the verdict is ✅ AND the PR is still at this commit, mergeable and CI green; otherwise comment.
+# A check that did not pass is named in $why. AUTO_REQUIRED_CHECK_PIPELINE_STATUS=false skips the CI test entirely (empty or anything
+# else means true). It fails closed: a PR state that cannot be read is a comment.
 auto_event() {
+  local cireq=1 prj
+  case "$(tr A-Z a-z <<<"${AUTO_REQUIRED_CHECK_PIPELINE_STATUS:-true}")" in false|0|no|off) cireq=0 ;; esac
   event=comment; why="verdict is not ✅"
   case "$(jq -r .report "$3" 2>/dev/null | grep -m1 '^## Verdict:')" in "## Verdict: ✅"*)
-    why="$(gh pr view "$1" --repo "$REPO" --json headRefOid,mergeable,statusCheckRollup </dev/null | jq -r --arg s "$2" '
-      if .headRefOid != $s then "there is a new commit after the review"
+    if ! prj="$(gh pr view "$1" --repo "$REPO" --json headRefOid,mergeable,statusCheckRollup </dev/null 2>/dev/null)" || ! jq -e . >/dev/null 2>&1 <<<"$prj"; then
+      why="could not read the PR state from GitHub"; return 0
+    fi
+    why="$(jq -r --arg s "$2" --argjson cireq "$cireq" '
+      [.statusCheckRollup[] | select(((.conclusion // .state) | IN("SUCCESS","NEUTRAL","SKIPPED")) | not)
+         | "\(.name // .context) (\((.conclusion // .state) | ascii_downcase))"] as $bad
+      | if .headRefOid != $s then "there is a new commit after the review"
       elif .mergeable != "MERGEABLE" then "merge status is \(.mergeable)"
-      elif (.statusCheckRollup|length) == 0 or any(.statusCheckRollup[]; ((.conclusion // .state) | IN("SUCCESS","NEUTRAL","SKIPPED")) | not) then "CI is not green"
-      else "" end')"
+      elif $cireq == 1 and (.statusCheckRollup|length) == 0 then "the PR has no CI checks"
+      elif $cireq == 1 and ($bad|length) > 0 then "CI is not green: " + ($bad | join(", "))
+      else "" end' <<<"$prj")" || why="could not evaluate the PR state"
     [ -n "$why" ] || event=approve ;;
   esac
 }

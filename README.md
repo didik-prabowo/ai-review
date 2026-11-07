@@ -210,13 +210,14 @@ average per review: input 682.0K, output 136.5K, cache-read 9.56M, est. 7.93 USD
 ### Auto-approve conditions
 
 `-e auto` approves only when **all** of these are true, and posts a `comment` review otherwise (the reason is printed to
-stderr, for example `verdict ✅ but CI is not green, so comment`):
+stderr, for example `CI is not green: Build (failure), so comment`):
 
 1. The report header is `## Verdict: ✅` (ready to merge). Any other verdict (🟡 ready to merge after..., needs fixes, ❌),
    or a missing/odd header, means `comment`.
 2. The PR head is still the reviewed commit (no new pushes since the review).
 3. GitHub reports the PR as `MERGEABLE` (no conflicts; `UNKNOWN` counts as not mergeable).
-4. There is at least one check and every check is `SUCCESS`, `NEUTRAL` or `SKIPPED` (pending or failed means not green).
+4. Unless `AUTO_REQUIRED_CHECK_PIPELINE_STATUS=false` (then CI is not looked at; default `true`, also when empty), there is at least one check
+   and every check is `SUCCESS`, `NEUTRAL` or `SKIPPED` (pending, failed or cancelled means not green, and the message names the check).
 
 The verdict is still the AI's judgement. `auto` approves in your name without you looking, so use it only once draft
 results have proven reliable.
@@ -408,6 +409,7 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 | `TEMPLATE` | `templates/pr-review-01.md` | Report format, relative to the tool folder |
 | `TEAM_AUTHORS` | per repo | GitHub logins (lowercase) whose PRs are reviewed; empty means all authors |
 | `INCLUDE_UNREQUESTED` | `0` | `1`: also queue the open PRs of every `TEAM_AUTHORS` login when nobody requested your review, for repos where review is not always requested. Needs `TEAM_AUTHORS`; costs one extra GitHub search per author. `MAX_PR` still caps what `rvw inbox` takes |
+| `AUTO_REQUIRED_CHECK_PIPELINE_STATUS` | `true` | `true` (or empty): `auto` and `submit auto` approve only when CI passed. `false`: CI status is not looked at, for repos where CI does not gate the merge. The verdict, the reviewed commit and `MERGEABLE` are still required |
 | `REVIEW_SKILL` | per repo | Skill name, or a skill folder path relative to `TARGET` |
 | `LOCAL_INCLUDE` | per repo | Git-ignored local files copied into the review worktree |
 | `VERBOSE` | `0` | `1` shows the AI steps live |
