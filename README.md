@@ -491,3 +491,7 @@ data/              created automatically:
 - **No debounce**: a PR with many small pushes is reviewed after each one (up to `TIMEOUT` each).
 - **Scripts must not be edited while a run is in progress** (see Troubleshooting).
 - **Permalinks assume github.com.** GitHub Enterprise hosts need the URL in `post` changed.
+
+## License
+
+[MIT](LICENSE)
