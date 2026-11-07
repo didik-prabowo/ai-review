@@ -46,11 +46,17 @@ dry_summary() {   # [inline-count body-count]
   if [ "${1:-0}" -gt 0 ]; then printf '\n──── %s inline comment(s) on code lines ────\n' "$1"; jq -r '.[]|"\(.path):\(.line)\n  \(.body)\n"' <<<"$inline"; fi
 }
 
+# the text is public: it must not name the private local setup (the prompt forbids it; this catches a slip)
+if grep -qiE 'AGENTS\.local|CLAUDE\.local|local-docs' <<<"$report"$'\n'"$(jq -r '.[].body' <<<"$findings")"; then
+  echo "#$pr: the text names a private local file (AGENTS.local.md, CLAUDE.local.md or local-docs)" >&2
+  if [ "$dry" = 0 ] && [ "$event" != draft ]; then echo "#$pr: not posted. Post it as a draft, edit that mention out, then submit: rvw post -e draft $pr" >&2; exit 4; fi
+fi
+
 if [ "$event" = plain ]; then
   # an ordinary comment cannot attach to a code line: findings become a path:line list in the body
   # findings = permalinks to the line at the reviewed commit (stay correct when the PR changes) + a commit note at the end
   body="$(jq -nr --arg u "https://github.com/$REPO" --arg sha "$sha" --argjson f "$findings" --arg rep "$report" \
-    '$rep+"\n\n"+([$f[]|"- [`\(.path):\(.line)`](\($u)/blob/\($sha)/\(.path)#L\(.line)) \(.body)"]|join("\n"))
+    '$rep+(if ($f|length) > 0 then "\n\n### 📎 Findings by line\n\n"+([$f[]|"- [`\(.path):\(.line)`](\($u)/blob/\($sha)/\(.path)#L\(.line)) \(.body)"]|join("\n")) else "" end)
       +"\n\n_Direview di commit [\($sha[:8])](\($u)/commit/\($sha))_"')"
   if [ "$dry" = 1 ]; then dry_summary; exit 0; fi
   url="$(jq -n --arg b "$body" '{body:$b}' | gh api -X POST "repos/$REPO/issues/$pr/comments" --input - -q .html_url)"
@@ -70,7 +76,7 @@ else
      | ($rep | split("\n") | map(if test("^[0-9]+\\. ") and (. as $l | [$l | match("`([^`:]+):([0-9]+)(?:-([0-9]+))?`"; "g").captures | map(.string)] | any(.[]; . as $c | any($ik[]; .p == $c[0] and ($c[1] | tonumber) <= .l and .l <= (($c[2] // $c[1]) | tonumber)))) then . + " 💬 inline" else . end) | join("\n")) as $rm
      | (if $ni == 0 then $rep
         elif ($rm | test("(^|\n)### [^\n]*Findings")) then ($rm | sub("(?<h>(^|\n)### [^\n]*Findings[^\n]*\n)"; "\(.h)\n\($note)\n"))
-        else $rm + "\n\n" + $note end) + (if ($o|length) > 0 then "\n\n" + ([$o[]|"- [`\(.path):\(.line)`](\($u)/blob/\($sha)/\(.path)#L\(.line)) \(.body)"]|join("\n")) else "" end)')"
+        else $rm + "\n\n" + $note end) + (if ($o|length) > 0 then "\n\n### 📎 Outside the diff\n\n" + ([$o[]|"- [`\(.path):\(.line)`](\($u)/blob/\($sha)/\(.path)#L\(.line)) \(.body)"]|join("\n")) else "" end)')"
   if [ "$dry" = 1 ]; then dry_summary "$(jq length <<<"$inline")" "$(jq length <<<"$rest")"; exit 0; fi
   # GitHub allows one pending review per user per PR: a second one is refused with a bare 422, so say what is wrong before trying
   pend="$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" </dev/null | jq -rs --arg me "$ME" 'add | map(select(.user.login == $me and .state == "PENDING")) | last | .id // empty')"
@@ -85,7 +91,7 @@ else
     # GitHub rejects the whole review if one inline line is outside the diff: put the findings in the body
     echo "#$pr: GitHub rejected the inline comments (lines outside the diff), findings moved into the body" >&2
     review="$(jq -n --arg sha "$sha" --argjson f "$findings" --arg rep "$report" \
-      '{commit_id:$sha, body:($rep+"\n\n"+([$f[]|"- `\(.path):\(.line)` \(.body)"]|join("\n")))}' |
+      '{commit_id:$sha, body:($rep+(if ($f|length) > 0 then "\n\n### 📎 Findings by line\n\n"+([$f[]|"- `\(.path):\(.line)` \(.body)"]|join("\n")) else "" end))}' |
       gh api -X POST "repos/$REPO/pulls/$pr/reviews" --input -)"
   }
   rid="$(jq -r .node_id <<<"$review")"; rnum="$(jq -r .id <<<"$review")"; url="$(jq -r .html_url <<<"$review")"

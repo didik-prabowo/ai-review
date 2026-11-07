@@ -30,3 +30,4 @@ In the report, write the location of every finding as `path:line` in backticks, 
 Omit any template section that would be empty, header included (for example Suggestions with nothing to suggest).
 Language: write the report and every comment in Indonesian; keep the template headings as they are (English).
 Style: to the point, no reviewer names, no framing such as "found during review".
+Private setup: never name your own local files or tools in the report or in any comment: local convention files (`AGENTS.local.md`, `CLAUDE.local.md`, anything under `local-docs/`), local skills, or the review tool. People reading the PR cannot see them. If a local rule is why you flag something, state the rule and the reason in plain words, without saying where it comes from.
