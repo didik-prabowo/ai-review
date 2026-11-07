@@ -1,0 +1,6 @@
+#!/bin/bash
+# posted [count]   comments/reviews this tool has posted, newest first (default 20)
+DIR="$(cd "$(dirname "$0")" && pwd)"
+ls "$DIR"/data/out/*/posted.jsonl >/dev/null 2>&1 || { echo "nothing posted yet"; exit 0; }
+cat "$DIR"/data/out/*/posted.jsonl | jq -rs --argjson n "${1:-20}" 'sort_by(.time)|reverse|.[:$n][]
+  | [.time, .repo, "#\(.pr)", .sha[:8], .event, "\(.findings) findings", .url] | @tsv' | column -t -s "$(printf '\t')"

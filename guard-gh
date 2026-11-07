@@ -1,0 +1,37 @@
+#!/bin/bash
+# PreToolUse hook for the AI during a review (Bash, Write, Edit): rejects gh commands that write to GitHub and any write to
+# $REFERENCE_DIR (the legacy checkout, read-only). Exit 2 = blocked.
+# Installed by ./review through --settings. A review may only read; posting is ./post's job.
+in="$(cat)"
+tool="$(jq -r '.tool_name // ""' <<<"$in")"
+deny() { echo "blocked: review may only read ($1)" >&2; exit 2; }
+ref="$(tr 'A-Z' 'a-z' <<<"${REFERENCE_DIR:-}")"; ref="${ref%/}"
+
+case "$tool" in
+  Write|Edit|NotebookEdit)
+    path="$(jq -r '.tool_input.file_path // .tool_input.notebook_path // ""' <<<"$in" | tr 'A-Z' 'a-z')"
+    [ -z "$ref" ] || case "$path" in "$ref"|"$ref"/*) deny "writing to $REFERENCE_DIR" ;; esac
+    exit 0 ;;
+esac
+
+cmd="$(jq -r '.tool_input.command // ""' <<<"$in" | tr 'A-Z' 'a-z')"
+has() { grep -Eq "$1" <<<"$cmd"; }
+
+has 'gh[[:space:]]+(pr|issue)[[:space:]]+(comment|review|merge|close|edit|ready|reopen|create|lock)' && deny "gh pr/issue write"
+if has 'gh[[:space:]]+api'; then
+  has '(-x|--method)[[:space:]=]*(post|put|patch|delete)' && deny "gh api with a write method"
+  has 'mutation' && deny "graphql mutation"
+  # field/--input turns gh api into a POST, except graphql (read query) or an explicit GET
+  if ! has 'graphql' && ! has '(-x|--method)[[:space:]=]*get' && has '(^|[[:space:]])(-f|--field|--raw-field|--input)([[:space:]=]|$)'; then
+    deny "gh api with a field/--input becomes a POST"
+  fi
+fi
+
+# the reference checkout: only read-only git on it, and nothing may be redirected into it
+if [ -n "$ref" ] && grep -qF -- "$ref" <<<"$cmd"; then
+  refre="$(sed 's/[][\\.*^$+?(){}|/-]/\\&/g' <<<"$ref")"
+  has "git[[:space:]]+-c[[:space:]]+['\"]?$refre['\"]?[[:space:]]+(show|log|ls-tree|grep|cat-file|diff|rev-parse|fetch|for-each-ref)([[:space:]]|\$)" ||
+    deny "only read-only git (show/log/grep/ls-tree/fetch) in $REFERENCE_DIR"
+  has ">[[:space:]]*['\"]?$refre" && deny "writing to $REFERENCE_DIR"
+fi
+exit 0

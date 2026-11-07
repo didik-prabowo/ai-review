@@ -1,0 +1,49 @@
+#!/bin/bash
+# Prints "<pr> <sha> <NEW|UPDATED> <sha-of-my-last-review|->" for the PRs that need processing.
+# Skipped: my own PRs, a SHA already processed, or a pending draft review of mine.
+# UPDATED = I reviewed/posted/commented before (submitted review, posted.jsonl, or plain comment); the diff baseline = the last commit at that time.
+. "$(dirname "$0")/lib.sh"
+
+if [ "${1:-}" = -p ]; then   # human-readable view: #PR (link to GitHub)  STATUS  time  @author  title
+  tty=0; [ -t 1 ] && tty=1   # the PR number becomes a hyperlink (OSC 8) only when the output is a terminal
+  "$0" | awk -v repo="$REPO" -v tty="$tty" '{ t=$0; sub(/^([^ ]+ ){6}/, "", t); o=$6; gsub("_", " ", o)
+    n="#" $1; pad=sprintf("%*s", 8 - length(n), "")
+    if (tty) n="\033]8;;https://github.com/" repo "/pull/" $1 "\033\\" n "\033]8;;\033\\"
+    printf "%s%s%-8s %s  @%-18s %s\n", n, pad, $3, o, $5, t }'; exit
+fi
+
+# One GraphQL query for all PRs (review requested from me or reviewed by me) with my reviews and comments,
+# so there is no call per PR (it used to take ~55 s for 18 PRs). Max 100 PRs per search.
+Q='query($a:String!,$b:String!,$me:String!){
+  a: search(query:$a, type:ISSUE, first:100){nodes{...F}}
+  b: search(query:$b, type:ISSUE, first:100){nodes{...F}}
+}
+fragment F on PullRequest {
+  number title createdAt headRefOid author{login}
+  mine: reviews(author:$me, last:20){nodes{state commit{oid}}}
+  comments(last:100){nodes{author{login} createdAt}}
+}'
+base_q="repo:$REPO is:pr is:open draft:false"
+data="$(gh api graphql -f query="$Q" -f me="$ME" -f a="$base_q review-requested:$ME" -f b="$base_q reviewed-by:$ME" </dev/null)" &&
+  jq -e '.data.a and .data.b' <<<"$data" >/dev/null || { echo "could not fetch the queue from GitHub" >&2; exit 1; }
+
+# columns: pr sha author created pending? my-review-commit time-of-my-last-comment title   ("-" = none)
+jq -r --arg me "$ME" '[.data.a.nodes[], .data.b.nodes[]] | unique_by(.number) | sort_by(.number) | reverse | .[]
+  | [.number, .headRefOid, (.author.login // "ghost"), .createdAt,
+     (([.mine.nodes[].state] | any(. == "PENDING")) | tostring),
+     (.mine.nodes | last | .commit.oid // "-"),
+     ([.comments.nodes[] | select(.author.login == $me)] | last | .createdAt // "-"),
+     .title] | @tsv' <<<"$data" |
+while IFS=$'\t' read -r pr sha author created pend mycommit at title; do
+  opened="$(date -r "$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$created" +%s)" '+%Y-%m-%d_%H:%M')"   # waktu lokal; _ = pengganti spasi
+  [ "$author" = "$ME" ] && continue
+  # outside the team: not reviewed even if requested from me
+  [ -n "$TEAM_AUTHORS" ] && [[ " $TEAM_AUTHORS " != *" $(tr A-Z a-z <<<"$author") "* ]] && continue
+  [ "$(cat "$STATE/$pr" 2>/dev/null)" = "$sha" ] && continue
+  [ "$(failcount "$pr" "$sha")" -ge "$MAX_FAILS" ] && { echo "#$pr skipped: failed $MAX_FAILS times at this commit (rm $STATE/$pr.fails to force)" >&2; continue; }
+  [ "$pend" = true ] && continue   # I already have a pending draft review
+  base="$(prbase "$pr" "$mycommit" "$at")"
+  [ "$base" = "$sha" ] && continue
+
+  if [ "$base" = "-" ]; then echo "$pr $sha NEW - $author $opened $title"; else echo "$pr $sha UPDATED $base $author $opened $title"; fi
+done

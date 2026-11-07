@@ -1,0 +1,33 @@
+#!/bin/bash
+# submit-draft [-n] <pr> <auto|comment|approve|request-changes|discard>
+# Acts on MY pending review (the draft) of a PR: submit it with an event (its inline comments stay attached) or delete it.
+# auto picks approve or comment from the verdict, exactly like post -e auto; -n only prints what would happen.
+# A submit is recorded in data/out/<repo>/posted.jsonl like any other post. Used by the TUI (Drafts tab, enter).
+. "$(dirname "$0")/lib.sh"
+dry=0; [ "${1:-}" != -n ] || { dry=1; shift; }
+pr=${1:?pr} act=${2:?action}
+case "$act" in auto|comment|approve|request-changes|discard) ;; *) echo "unknown action: $act" >&2; exit 64 ;; esac
+
+rv="$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" </dev/null | jq -s --arg me "$ME" 'add | map(select(.user.login == $me and .state == "PENDING")) | last // empty')"
+[ -n "$rv" ] || { echo "#$pr: you have no pending draft on this PR" >&2; exit 1; }
+id="$(jq -r .id <<<"$rv")"; sha="$(jq -r .commit_id <<<"$rv")"
+
+if [ "$act" = auto ]; then
+  res="$(pfx "$pr" "$sha").json"
+  if [ -f "$res" ]; then auto_event "$pr" "$sha" "$res"; else event=comment; why="no local review result for this commit"; fi
+  act=$event
+  [ "$dry" = 1 ] && { echo "auto picks: $act${why:+ ($why)}"; exit 0; }
+  [ "$act" = approve ] || echo "#$pr auto: $why, so comment" >&2
+fi
+[ "$dry" = 0 ] || { echo "$act the draft on #$pr"; exit 0; }
+
+if [ "$act" = discard ]; then
+  gh api -X DELETE "repos/$REPO/pulls/$pr/reviews/$id" </dev/null >/dev/null
+  echo "#$pr: draft discarded (nothing was sent to anyone)"; exit 0
+fi
+
+url="$(gh api -X POST "repos/$REPO/pulls/$pr/reviews/$id/events" -f event="$(tr a-z- A-Z_ <<<"$act")" -q .html_url </dev/null)"
+n=0; [ -f "$OUT/posted.jsonl" ] && n="$(jq -rs --argjson pr "$pr" --arg s "$sha" '[.[] | select(.pr == $pr and .sha == $s)] | last | .findings // 0' "$OUT/posted.jsonl")"
+jq -nc --arg t "$(date '+%Y-%m-%d %H:%M')" --arg repo "$REPO_CFG" --argjson pr "$pr" --arg sha "$sha" --arg ev "$act" \
+  --argjson n "${n:-0}" --arg u "$url" '{time:$t,repo:$repo,pr:$pr,sha:$sha,event:$ev,findings:$n,url:$u}' >>"$OUT/posted.jsonl"
+echo "#$pr $act: draft submitted — $url"

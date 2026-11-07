@@ -1,0 +1,12 @@
+# Runtime output: holds diffs and reviews of private repos (state, out, worktree, lock, log)
+data/
+
+# Per-repo / per-company config (local paths, author lists). Only the example is shared.
+repos/*.env
+
+# Secrets and local files
+.env
+*.local
+*.local.*
+
+.DS_Store

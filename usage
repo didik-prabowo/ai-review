@@ -1,0 +1,44 @@
+#!/bin/bash
+# usage                 token use of every review of the current repo (REPO_CFG) or, without it, of all repos
+# usage --one <log>     one compact JSON line for a review log (used by ./review to keep a summary next to the result)
+# The numbers come from the last "result" event of the AI's stream log (all sub-agents together). The dollar figure is the AI CLI's own
+# estimate: with a model name it does not know (a gateway alias) it cannot price it, so treat it as a rough guide, not a bill.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+one() {   # <log>
+  jq -n -c 'reduce inputs as $e ({a: {}, c: {}, r: null};
+      if $e.type == "assistant" then
+        reduce ($e.message.content[]? | select(.type == "tool_use" and (.name == "Agent" or .name == "Task"))) as $t (.; .a[$t.id] = 1)
+        | reduce ($e.message.content[]? | select(.type == "tool_use" and ((.name | test("codegraph")) or ((.input.command // "") | test("codegraph (explore|query|node)"))))) as $t (.; .c[$t.id] = 1)
+      elif $e.type == "result" then .r = $e else . end)
+    | select(.r != null)
+    | .r.modelUsage as $m
+    | {in: ([$m[].inputTokens] | add), out: ([$m[].outputTokens] | add), cacheRead: ([$m[].cacheReadInputTokens] | add),
+       cost: .r.total_cost_usd, basis: ([$m[].costBasis] | first), agents: (.a | length), cgcalls: (.c | length)}' "$1" 2>/dev/null
+}
+
+if [ "${1:-}" = --one ]; then one "${2:?log}"; exit; fi
+
+. "$DIR/lib.sh" 2>/dev/null || true
+roots=("$DIR"/data/out/*/); [ -z "${REPO_CFG:-}" ] || roots=("$OUT/")
+{
+  for root in "${roots[@]}"; do
+    # one row per result prefix <pr>/<sha8>: its summary (<sha8>.usage.json) wins, else it is worked out from the raw log;
+    # the 8-hex pattern leaves out other files such as <sha8>.codegraph.log
+    for pfx in $(ls "$root"*/????????.log "$root"*/????????.usage.json 2>/dev/null | sed -E 's/\.(log|usage\.json)$//' | sort -u); do
+      pr="$(basename "$(dirname "$pfx")")"; sha="$(basename "$pfx")"
+      if [ -s "$pfx.usage.json" ]; then j="$(cat "$pfx.usage.json")"; src="$pfx.usage.json"
+      else j="$(one "$pfx.log" || true)"; src="$pfx.log"; fi
+      [ -n "$j" ] || continue
+      jq -r --arg pr "$pr" --arg sha "$sha" --arg repo "$(basename "$root")" --arg t "$(date -r "$src" '+%m-%d %H:%M')" \
+        '[$t, $repo, "#" + $pr, $sha, (.agents | tostring), (.in | tostring), (.out | tostring), (.cacheRead | tostring), (.cost | tostring), (if .codegraph then "on:" + ((.cgcalls // 0) | tostring) else "-" end)] | @tsv' <<<"$j"
+    done
+  done
+} | sort | awk -F'\t' '
+  function h(n) { return n >= 1e6 ? sprintf("%.2fM", n / 1e6) : n >= 1e3 ? sprintf("%.1fK", n / 1e3) : n "" }
+  BEGIN { printf "%-11s %-6s %-8s %-9s %6s %9s %9s %10s %9s %6s\n", "WHEN", "REPO", "PR", "COMMIT", "AGENTS", "INPUT", "OUTPUT", "CACHE-READ", "EST-USD", "CG" }
+  { printf "%-11s %-6s %-8s %-9s %6s %9s %9s %10s %9.2f %6s\n", $1, $2, $3, $4, $5, h($6), h($7), h($8), $9, $10
+    n++; a += $5; i += $6; o += $7; c += $8; u += $9 }
+  END { if (!n) { print "no review logs with usage data yet (run reviews with VERBOSE=1, as the TUI does)"; exit }
+        printf "%-11s %-6s %-8s %-9s %6d %9s %9s %10s %9.2f\n", "TOTAL", "", n " runs", "", a, h(i), h(o), h(c), u
+        printf "average per review: input %s, output %s, cache-read %s, est. %.2f USD\n", h(i / n), h(o / n), h(c / n), u / n }'

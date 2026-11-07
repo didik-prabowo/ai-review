@@ -1,0 +1,57 @@
+# Shared configuration, sourced by the other scripts. Needs REPO_CFG (a file name in repos/, without .env).
+set -eu
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_CFG="${REPO_CFG:?set REPO_CFG, e.g. REPO_CFG=myrepo}"
+[ -f "$DIR/repos/$REPO_CFG.env" ] || { echo "no such repo config: repos/$REPO_CFG.env" >&2; exit 1; }
+. "$DIR/repos/$REPO_CFG.env"   # the per-repo file is read first so it wins over the global one
+. "$DIR/config.env"
+
+BASE_DIR="$DIR/data"; STATE="$BASE_DIR/state/$REPO_CFG"; OUT="$BASE_DIR/out/$REPO_CFG"
+mkdir -p "$STATE" "$OUT"
+
+# Result files per PR: data/out/<repo>/<pr>/<sha8>.{json,log,threads.json,delta.diff}
+pfx() { mkdir -p "$OUT/$1"; echo "$OUT/$1/${2:0:8}"; }   # <pr> <sha> -> path prefix
+
+# Failure count per PR at the same commit: data/state/<repo>/<pr>.fails holds "<sha> <count>"
+failcount() { local n; n="$(awk -v s="$2" '$1==s{print $2}' "$STATE/$1.fails" 2>/dev/null)"; echo "${n:-0}"; }   # <pr> <sha>
+failbump() { echo "$2 $(( $(failcount "$1" "$2") + $3 ))" >"$STATE/$1.fails"; }                                 # <pr> <sha> <+1|-1>
+
+REPO="${REPO:-$(cd "$TARGET" && gh repo view --json nameWithOwner -q .nameWithOwner)}"
+ME="${ME:-$(gh api user -q .login)}"
+
+# Baseline "already handled by me" for one PR: its commit sha, or "-" if never handled.
+# Order: my last submitted review, overridden by the last post made through the tool (not a draft); if still empty,
+# my last plain comment (it has no commit_id: use the last PR commit before that comment, or the parent
+# first commit = the whole PR).
+prbase() {   # <pr> [commit of my last review, "-" if none] [time of my last comment, "-" if none]
+  local pr=$1 base posted at   # optional arguments from list-prs (already fetched in one go); without them they are fetched per PR
+  if [ $# -ge 2 ]; then base=$2
+  else base="$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" </dev/null | jq -rs --arg me "$ME" 'add|[.[]|select(.user.login==$me)]|last|.commit_id // "-"')"; fi
+  posted=""; [ -f "$OUT/posted.jsonl" ] && posted="$(jq -rs --argjson pr "$pr" '[.[]|select(.pr==$pr and .event!="draft")]|last|.sha // empty' "$OUT/posted.jsonl")"
+  [ -z "$posted" ] || base="$posted"
+  if [ "$base" = "-" ]; then
+    if [ $# -ge 3 ]; then at=$3; [ "$at" != "-" ] || at=""
+    else at="$(gh api --paginate "repos/$REPO/issues/$pr/comments" </dev/null | jq -rs --arg me "$ME" 'add|map(select(.user.login==$me))|last|.created_at // empty')"; fi
+    if [ -n "$at" ]; then
+      base="$(gh api --paginate "repos/$REPO/pulls/$pr/commits" </dev/null | jq -rs --arg at "$at" \
+        'add as $c | ([$c[]|select(.commit.committer.date <= $at)]|last|.sha) // $c[0].parents[0].sha')"
+    fi
+  fi
+  echo "$base"
+}
+
+# auto_event <pr> <sha> <result.json>: sets $event (approve|comment) and $why (empty when approving).
+# approve only if the verdict is ✅ AND the PR is still at this commit, mergeable and CI green; otherwise comment.
+auto_event() {
+  event=comment; why="verdict is not ✅"
+  case "$(jq -r .report "$3" 2>/dev/null | grep -m1 '^## Verdict:')" in "## Verdict: ✅"*)
+    why="$(gh pr view "$1" --repo "$REPO" --json headRefOid,mergeable,statusCheckRollup </dev/null | jq -r --arg s "$2" '
+      if .headRefOid != $s then "there is a new commit after the review"
+      elif .mergeable != "MERGEABLE" then "merge status is \(.mergeable)"
+      elif (.statusCheckRollup|length) == 0 or any(.statusCheckRollup[]; ((.conclusion // .state) | IN("SUCCESS","NEUTRAL","SKIPPED")) | not) then "CI is not green"
+      else "" end')"
+    [ -n "$why" ] || event=approve ;;
+  esac
+}

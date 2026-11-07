@@ -1,0 +1,113 @@
+#!/bin/bash
+# post [-n] [-e auto|plain|draft|comment|approve|request-changes] <pr> [sha]
+# -n: dry run, print what would be posted (mode, findings, body preview) and change nothing.
+# Reads the review result. Default -e plain: one ordinary comment on the PR (no event, not listed among the
+# Reviewers); sent at once.
+# draft: pending review + replies to threads that are fixed, sent to nobody.
+# comment/approve/request-changes: the review is submitted at once with that decision.
+# auto: always a review (never plain): verdict "## Verdict: ✅" + PR still at this commit + no conflict + all CI green
+#       -> approve; otherwise (🟡 ready to merge after ..., needs fixes, ❌, or a condition above fails) -> comment.
+# sha may be shortened, or left empty = the latest review result of that PR.
+# Every post is recorded in data/out/<repo>/posted.jsonl (see ./posted).
+. "$(dirname "$0")/lib.sh"
+event=plain dry=0 why=""
+while :; do case "${1:-}" in -e) event=${2:?mode}; shift 2;; -n) dry=1; shift;; *) break;; esac; done
+requested=$event
+case "$event" in auto|draft|comment|approve|request-changes|plain) ;; *) echo "unknown event: $event" >&2; exit 64;; esac
+pr=${1:?pr} sha=${2:-}
+if [ -z "$sha" ]; then
+  sha="$(basename "$(ls -t "$OUT/$pr"/????????.json 2>/dev/null | head -1)" .json)"
+  [ -n "$sha" ] || { echo "#$pr: no review result yet" >&2; exit 1; }
+fi
+if [ "${#sha}" -lt 40 ]; then sha="$(gh api "repos/$REPO/commits/$sha" -q .sha </dev/null)"; fi
+res="$(pfx "$pr" "$sha").json"
+[ -f "$res" ] || { echo "#$pr: no review result file $res" >&2; exit 1; }
+
+if [ "$event" = auto ]; then   # approve only if verdict ✅ AND PR still at this commit, mergeable, CI green; otherwise comment
+  auto_event "$pr" "$sha" "$res"
+  [ "$event" = approve ] || echo "#$pr auto: $why, so comment" >&2
+fi
+
+report="$(jq -r .report "$res" | "$DIR/clean-report")"   # empty sections (e.g. Suggestions) are dropped with their header
+# a finding with a severity gets it as a bold prefix ("**Major:** ..."); results without the field are posted as they are
+findings="$(jq --argjson m "$MIN_CONF" '[.findings[]?|select(.confidence>=$m)
+  | if (.severity // "") != "" then .body = "**\(.severity[:1]|ascii_upcase)\(.severity[1:]):** " + .body else . end]' "$res")"
+# replies go only to threads fetch-context saved for this commit (GraphQL node ids): the AI may invent entries, e.g. REST comment ids
+tf="$(pfx "$pr" "$sha").threads.json"; ids="$( [ -f "$tf" ] && jq -c '[.[].id]' "$tf" || echo '[]' )"
+fixed="$(jq --argjson ids "$ids" '[.threads[]?|select(.status=="fixed" and ((.evidence//"")|length)>0 and (.id as $i | $ids | index($i) != null))]' "$res")"
+
+dry_summary() {   # [inline-count body-count]
+  echo "Mode:    $event$([ "$requested" = auto ] && echo " (picked by auto)")"
+  echo "Commit:  ${sha:0:8}"
+  [ "$requested" != auto ] || [ "$event" = approve ] || echo "Auto:    fell back to comment: $why"
+  echo "Findings (confidence >= $MIN_CONF): $(jq length <<<"$findings")${1:+ — $1 inline, $2 in the body}"
+  echo "Replies to fixed threads: $(jq length <<<"$fixed")"
+  printf '\n──── body, exactly as it will be posted ────\n%s\n' "$body"
+  if [ "${1:-0}" -gt 0 ]; then printf '\n──── %s inline comment(s) on code lines ────\n' "$1"; jq -r '.[]|"\(.path):\(.line)\n  \(.body)\n"' <<<"$inline"; fi
+}
+
+if [ "$event" = plain ]; then
+  # an ordinary comment cannot attach to a code line: findings become a path:line list in the body
+  # findings = permalinks to the line at the reviewed commit (stay correct when the PR changes) + a commit note at the end
+  body="$(jq -nr --arg u "https://github.com/$REPO" --arg sha "$sha" --argjson f "$findings" --arg rep "$report" \
+    '$rep+"\n\n"+([$f[]|"- [`\(.path):\(.line)`](\($u)/blob/\($sha)/\(.path)#L\(.line)) \(.body)"]|join("\n"))
+      +"\n\n_Direview di commit [\($sha[:8])](\($u)/commit/\($sha))_"')"
+  if [ "$dry" = 1 ]; then dry_summary; exit 0; fi
+  url="$(jq -n --arg b "$body" '{body:$b}' | gh api -X POST "repos/$REPO/issues/$pr/comments" --input - -q .html_url)"
+else
+  # GitHub rejects the WHOLE review if one inline comment points at a line outside the diff: only lines that are in the diff
+  # become inline comments, the rest go into the body (if the diff cannot be fetched, everything goes into the body)
+  bref="$(gh pr view "$pr" --repo "$REPO" --json baseRefName -q .baseRefName </dev/null)"
+  valid="$(gh api "repos/$REPO/compare/$bref...$sha" -H 'Accept: application/vnd.github.diff' </dev/null | "$DIR/diff-lines")"
+  inline="$(jq --argjson v "$valid" '[.[]|select(((.path+":"+(.line|tostring)) as $k | $v|index($k)) != null)]' <<<"$findings")"
+  rest="$(jq --argjson v "$valid" '[.[]|select(((.path+":"+(.line|tostring)) as $k | $v|index($k)) == null)]' <<<"$findings")"
+  [ "$(jq length <<<"$rest")" = 0 ] || echo "#$pr: $(jq length <<<"$rest") finding(s) outside the diff, moved into the body" >&2
+  # mark each numbered finding of the report that is also a comment on its code line ("💬 inline", matched by its `path:line`), and say so right
+  # under the Findings heading too (the note stays correct when a finding's location is written differently and so gets no mark)
+  body="$(jq -nr --arg u "https://github.com/$REPO" --arg sha "$sha" --argjson o "$rest" --arg rep "$report" --argjson ni "$(jq length <<<"$inline")" --argjson no "$(jq length <<<"$rest")" --argjson ik "$(jq -c '[.[] | {p: .path, l: .line}]' <<<"$inline")" \
+    '(if $no == 0 then "_\($ni) temuan di bawah ini juga ditandai langsung di baris kodenya (tab Files changed)._"
+      else "_\($ni) dari \($ni + $no) temuan di bawah ini juga ditandai langsung di baris kodenya (tab Files changed). \($no) lainnya ada di luar diff PR, jadi hanya tertulis di sini dan ditautkan di akhir laporan._" end) as $note
+     | ($rep | split("\n") | map(if test("^[0-9]+\\. ") and (. as $l | [$l | match("`([^`:]+):([0-9]+)(?:-([0-9]+))?`"; "g").captures | map(.string)] | any(.[]; . as $c | any($ik[]; .p == $c[0] and ($c[1] | tonumber) <= .l and .l <= (($c[2] // $c[1]) | tonumber)))) then . + " 💬 inline" else . end) | join("\n")) as $rm
+     | (if $ni == 0 then $rep
+        elif ($rm | test("(^|\n)### [^\n]*Findings")) then ($rm | sub("(?<h>(^|\n)### [^\n]*Findings[^\n]*\n)"; "\(.h)\n\($note)\n"))
+        else $rm + "\n\n" + $note end) + (if ($o|length) > 0 then "\n\n" + ([$o[]|"- [`\(.path):\(.line)`](\($u)/blob/\($sha)/\(.path)#L\(.line)) \(.body)"]|join("\n")) else "" end)')"
+  if [ "$dry" = 1 ]; then dry_summary "$(jq length <<<"$inline")" "$(jq length <<<"$rest")"; exit 0; fi
+  # GitHub allows one pending review per user per PR: a second one is refused with a bare 422, so say what is wrong before trying
+  pend="$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" </dev/null | jq -rs --arg me "$ME" 'add | map(select(.user.login == $me and .state == "PENDING")) | last | .id // empty')"
+  if [ -n "$pend" ]; then
+    echo "#$pr: you already have a pending draft here (review $pend), and GitHub allows only one. Submit it (Drafts tab, enter) or discard it first: ./submit-draft $pr <auto|comment|approve|request-changes|discard>" >&2
+    exit 3
+  fi
+  # no "event" field = PENDING (draft); always created, even without findings (the report still has to be delivered)
+  review="$(jq -n --arg sha "$sha" --argjson i "$inline" --arg b "$body" \
+    '{commit_id:$sha, comments:[$i[]|{path,line,side:"RIGHT",body}], body:$b}' |
+    gh api -X POST "repos/$REPO/pulls/$pr/reviews" --input - 2>/dev/null)" || {
+    # GitHub rejects the whole review if one inline line is outside the diff: put the findings in the body
+    echo "#$pr: GitHub rejected the inline comments (lines outside the diff), findings moved into the body" >&2
+    review="$(jq -n --arg sha "$sha" --argjson f "$findings" --arg rep "$report" \
+      '{commit_id:$sha, body:($rep+"\n\n"+([$f[]|"- `\(.path):\(.line)` \(.body)"]|join("\n")))}' |
+      gh api -X POST "repos/$REPO/pulls/$pr/reviews" --input -)"
+  }
+  rid="$(jq -r .node_id <<<"$review")"; rnum="$(jq -r .id <<<"$review")"; url="$(jq -r .html_url <<<"$review")"
+
+  jq -c '.[]' <<<"$fixed" | while read -r t; do
+    gh api graphql -f r="$rid" -f t="$(jq -r .id <<<"$t")" -f b="$(jq -r .evidence <<<"$t")" -f query='
+      mutation($r:ID!,$t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{
+        pullRequestReviewId:$r,pullRequestReviewThreadId:$t,body:$b}){comment{id}}}' </dev/null >/dev/null ||
+      echo "#$pr: could not reply to thread $(jq -r .id <<<"$t"), going on without that reply" >&2
+  done
+  # thread replies must be added before the submit: only a pending review can take replies
+  if [ "$event" != draft ]; then
+    if ! gh api -X POST "repos/$REPO/pulls/$pr/reviews/$rnum/events" -f event="$(tr a-z- A-Z_ <<<"$event")" >/dev/null; then
+      echo "#$pr: could not submit the $event review; deleting the pending one so nothing is left behind" >&2
+      gh api -X DELETE "repos/$REPO/pulls/$pr/reviews/$rnum" </dev/null >/dev/null 2>&1 || echo "#$pr: could not delete pending review $rnum, discard it on GitHub" >&2
+      exit 1
+    fi
+  fi
+fi
+
+jq -nc --arg t "$(date '+%Y-%m-%d %H:%M')" --arg repo "$REPO_CFG" --argjson pr "$pr" --arg sha "$sha" \
+  --arg ev "$event" --argjson n "$(jq length <<<"$findings")" --arg u "$url" \
+  '{time:$t,repo:$repo,pr:$pr,sha:$sha,event:$ev,findings:$n,url:$u}' >>"$OUT/posted.jsonl"
+echo "$sha" >"$STATE/$pr"
+echo "#$pr $event: $(jq length <<<"$findings") finding(s), $(jq length <<<"$fixed") fixed thread(s) — $url"

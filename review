@@ -1,0 +1,107 @@
+#!/bin/bash
+# review <pr> [sha] [base|-]     (butuh REPO_CFG)
+# empty sha = current PR head (may be shortened); empty base = worked out here (NEW or UPDATED, like list-prs).
+# Runs the AI for one PR; the JSON result is written to data/out/<repo>/<pr>/<sha8>.json. Posts nothing.
+# Can be run on its own to look at the result first.
+. "$(dirname "$0")/lib.sh"
+pr=${1:?pr} sha=${2:-} base=${3:-}
+[ -n "$sha" ] || sha="$(gh pr view "$pr" --repo "$REPO" --json headRefOid -q .headRefOid </dev/null)"
+if [ "${#sha}" -lt 40 ]; then sha="$(gh api "repos/$REPO/commits/$sha" -q .sha </dev/null)"; fi
+if [ -z "$base" ]; then base="$(prbase "$pr")"; [ "$base" != "$sha" ] || base=-; fi   # already handled at this head: full review
+# One review per PR at a time: the TUI, rvw-inbox and manual runs share the worktree. Exit 75 = busy (not a failure).
+LOCKD="$BASE_DIR/locks/$REPO_CFG-$pr"; mkdir -p "$BASE_DIR/locks"
+if [ -d "$LOCKD" ] && [ -n "$(find "$LOCKD" -maxdepth 0 -mmin +$((TIMEOUT / 60 + 15)))" ]; then rmdir "$LOCKD"; fi   # left by a crashed run
+mkdir "$LOCKD" 2>/dev/null || { echo "#$pr: another review of this PR is running, skipping" >&2; exit 75; }
+trap 'rmdir "$LOCKD" 2>/dev/null' EXIT
+echo "#$pr commit ${sha:0:8}: $([ "$base" = - ] && echo NEW || echo "UPDATED since ${base:0:8}")"
+pfx="$(pfx "$pr" "$sha")"; res="$pfx.json"; rm -f "$res"
+
+if [ -n "$REVIEW_SKILL" ]; then hint="using the skill $REVIEW_SKILL (if it is a folder path, read the SKILL.md inside it and follow it)"
+else hint="using this repo's own review skill if it has one; otherwise do a general code review and check the rules in the repo's AGENTS.md / CLAUDE.md"; fi
+
+# optional read-only reference checkout (the legacy implementation a rewrite is compared with); the guard hook forbids writes there
+ref=""; addref=()
+if [ -n "${REFERENCE_DIR:-}" ] && [ -e "$REFERENCE_DIR/.git" ]; then
+  export REFERENCE_DIR
+  addref=(--add-dir "$REFERENCE_DIR")
+  ref="Legacy reference (read-only): the original implementation lives in $REFERENCE_DIR. Compare behaviour against the remote branch origin/$REFERENCE_BRANCH, never the local checkout (it can be behind):
+first \`git -C $REFERENCE_DIR fetch origin $REFERENCE_BRANCH\`, then \`git -C $REFERENCE_DIR show origin/$REFERENCE_BRANCH:<path>\`, \`git -C $REFERENCE_DIR grep -n <pattern> origin/$REFERENCE_BRANCH -- <path>\` or \`git -C $REFERENCE_DIR ls-tree -r --name-only origin/$REFERENCE_BRANCH <dir>\`.
+Cite Java as file:line of that branch. Never write, check out, pull, reset or change anything there."
+fi
+p="$(<"$DIR/prompt.md")"
+p="${p//@PR@/$pr}"; p="${p//@REPO@/$REPO}"; p="${p//@SHA@/$sha}"; p="${p//@RES@/$res}"; p="${p//@SKILL_HINT@/$hint}"; p="${p//@MINUTES@/$((TIMEOUT / 60))}"; p="${p//@REFERENCE@/$ref}"
+p="$p
+
+## Report template (fill the \"report\" field)
+$(<"$DIR/$TEMPLATE")"
+
+if [ "$base" != - ]; then
+  "$DIR/fetch-context" "$pr" "$sha" "$base"
+  scope="review only that diff (the commits pushed since the reviewer's last review)"
+  [ -e "$pfx.rebased" ] && scope="review the whole diff in it: the diff since the reviewer's last review was unusable (the branch was rebased or force-pushed, or the base branch was merged into it), so this file is the full PR diff against the base branch, not only new commits"
+  p="$p
+
+This is a re-review. The reviewer's unresolved threads are in $pfx.threads.json.
+The diff to review is in $pfx.delta.diff.
+For each thread fill \"threads\" with fixed (evidence is in the HEAD code), partial, or open.
+For \"findings\", $scope."
+  if [ -s "$pfx.previous.md" ]; then
+    p="$p
+
+$pfx.previous.md holds the reviewer's earlier plain PR comments (a previous report or hand-written feedback), so there are no threads.
+For each point in it, check the HEAD code and state in the report whether it is fixed (with file:line evidence) or still open."
+  fi
+fi
+
+# the AI works in a temporary worktree at the PR commit, not in my working checkout
+wt="$BASE_DIR/wt/$REPO_CFG-$pr"
+git -C "$TARGET" worktree remove --force "$wt" 2>/dev/null || true
+git -C "$TARGET" fetch -q origin "pull/$pr/head"
+git -C "$TARGET" worktree add -q --detach "$wt" "$sha"
+trap 'git -C "$TARGET" worktree remove --force "$wt" >/dev/null 2>&1; rmdir "$LOCKD" 2>/dev/null' EXIT
+# git-ignored local files (local skills/rules) are not part of the checkout: copy those listed in LOCAL_INCLUDE
+root="$(git -C "$TARGET" rev-parse --show-toplevel)"
+for f in $LOCAL_INCLUDE; do
+  [ -e "$root/$f" ] && tar -C "$root" -cf - "$f" | tar -C "$wt" -xf -
+done
+cwd="$wt/$(git -C "$TARGET" rev-parse --show-prefix)"   # monorepo: go into the same subfolder
+
+# CodeGraph index of this checkout (built here, so it always matches the PR commit): off | on | auto (on when the PR changes >= CODEGRAPH_MIN_FILES files)
+cg=0; cgmode="${CODEGRAPH:-off}"
+if [ "$cgmode" = auto ]; then
+  nf="$(gh pr view "$pr" --repo "$REPO" --json changedFiles -q .changedFiles </dev/null 2>/dev/null)"
+  if [ "${nf:-0}" -ge "${CODEGRAPH_MIN_FILES:-15}" ] 2>/dev/null; then cgmode=on; else cgmode=off; fi
+fi
+if [ "$cgmode" = on ]; then
+  if command -v codegraph >/dev/null 2>&1 && (cd "$cwd" && codegraph init . >"$pfx.codegraph.log" 2>&1); then
+    cg=1
+    p="$p
+
+CodeGraph: an index of this exact checkout is ready in $cwd/.codegraph. To find a symbol, its definition, its callers, or the call path between symbols, use the codegraph_explore tool (or \`codegraph explore \"<symbol names or a question>\"\` in Bash) before reading files one by one: it returns the verbatim source of the relevant symbols and their call paths in one answer. Tell every sub-agent you start to do the same. Fall back to Read and Grep when it returns nothing or for non-code files."
+  else echo "#$pr: the CodeGraph index could not be built, reviewing without it (see $pfx.codegraph.log)" >&2; fi
+fi
+
+guard=(perl -e 'alarm shift; exec @ARGV' "$TIMEOUT")   # macOS has no `timeout`; alarm kills claude when time runs out
+# technical guard: a hook rejects `gh` commands that write to GitHub (allowedTools alone allows `gh api` with any method)
+settings='{"hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|NotebookEdit","hooks":[{"type":"command","command":"'"$DIR"'/guard-gh"}]}]}}'
+tools="Read,Grep,Glob,Write,Skill,Agent,Task,Bash(gh api:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(git show:*),Bash(git fetch:*)"
+if [ "$cg" = 1 ]; then tools="$tools,mcp__codegraph__codegraph_explore,Bash(codegraph explore:*),Bash(codegraph query:*),Bash(codegraph node:*)"; fi
+if [ -n "$ref" ]; then
+  for c in show log grep ls-tree cat-file; do tools="$tools,Bash(git -C $REFERENCE_DIR $c:*)"; done
+  tools="$tools,Bash(git -C $REFERENCE_DIR fetch origin $REFERENCE_BRANCH:*)"
+fi
+if [ "${VERBOSE:-0}" = 1 ]; then   # live: every AI step is shown in the terminal, the raw log is still saved
+  (cd "$cwd" && "${guard[@]}" "$CLAUDE_BIN" -p "$p" --add-dir "$BASE_DIR" ${addref[@]+"${addref[@]}"} --allowedTools "$tools" --settings "$settings" \
+    --verbose --output-format stream-json </dev/null) | tee "$pfx.log" |
+  jq -r --unbuffered 'select(.type=="assistant") | (if .parent_tool_use_id then "   ↳ " else "" end) as $i | .message.content[]
+    | if .type=="text" then $i + "💬 " + .text
+      elif .type=="tool_use" then $i + "🔧 " + .name + ": " + (((.input.subagent_type // "") + " " + ((.input.description // .input.command // .input.file_path // .input.pattern // (.input|tostring)) | tostring)) | ltrimstr(" ") | .[0:160])
+      else empty end'
+else
+  (cd "$cwd" && "${guard[@]}" "$CLAUDE_BIN" -p "$p" --add-dir "$BASE_DIR" ${addref[@]+"${addref[@]}"} --allowedTools "$tools" --settings "$settings") \
+    >"$pfx.log" 2>&1 </dev/null
+fi
+
+"$DIR/usage" --one "$pfx.log" 2>/dev/null | jq -c --argjson cg "$cg" '. + {codegraph: ($cg == 1)}' >"$pfx.usage.json" 2>/dev/null   # token summary kept next to the result: the raw log is deleted after LOG_DAYS
+[ -s "$pfx.usage.json" ] || rm -f "$pfx.usage.json"
+jq -e . "$res" >/dev/null || { echo "#$pr: no valid JSON result (it may also be a timeout after ${TIMEOUT}s), see $pfx.log" >&2; exit 1; }

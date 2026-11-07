@@ -1,0 +1,32 @@
+Review PR #@PR@ in @REPO@ (head @SHA@) @SKILL_HINT@.
+
+Do NOT post, submit, resolve, or comment anything on GitHub.
+Do not check out or modify any local branch; read code through `gh` / `git show`.
+@REFERENCE@
+
+How to run the skill: follow it exactly as written, step by step.
+- If the skill, or a skill it routes to, calls for more than one agent, pass or reviewer (in parallel or in sequence), run
+  each of them as its own sub-agent with the Agent tool, with the scope the skill gives. Do not do those passes yourself
+  inline and do not skip them. If the skill calls for a single reviewer, review alone.
+- Open a skill that routes to another skill with the Skill tool (for example `pr-review-protocol` or
+  `pr-review-toolkit:review-pr`), not only by reading its file. If a step names a slash command that is not available in
+  this session (such as `/code-review`), run the same pass as a sub-agent with the same scope instead of skipping it.
+- Sub-agents only read and report. They must not post, reply, resolve, edit files or run follow-through steps. Skip every
+  step of the skill that posts to the PR, replies to or resolves threads, applies fixes or merges: this prompt overrides it.
+- You are the only one who writes the result file. Treat a sub-agent's finding as a lead and verify it in the code before
+  it becomes a finding. Start the sub-agents of independent passes together, not one after another.
+- You have at most @MINUTES@ minutes in total, sub-agents included. Plan the passes so the result is written in time.
+
+Write the final result ONLY as JSON to the file @RES@, shaped like:
+{"report":"the review report in markdown, following the template below (without the RULES comment block)",
+ "findings":[{"path":"file","line":<line number in the HEAD version, right side of the diff>,"severity":"blocker|major|minor","body":"comment","confidence":0-100}],
+ "threads":[{"id":"<thread id>","status":"fixed|partial|open","evidence":"file:line or commit"}]}
+
+Give a low confidence to findings you are unsure about.
+In the report, write the location of every finding as `path:line` in backticks, exactly the path and line of its entry in "findings" (one location per finding): the posting step uses it to mark which findings also became comments on the code lines.
+"threads" is only for a re-review: use the ids exactly as they appear in the threads file named below. For a first review, or for any id that is not in that file, leave "threads" as [] (never put comment ids or numbers you find elsewhere in it).
+"severity" is the same level the report template gives that finding (Blocker, Major or Minor); do not repeat the level inside "body", it is added when posting.
+
+Omit any template section that would be empty, header included (for example Suggestions with nothing to suggest).
+Language: write the report and every comment in Indonesian; keep the template headings as they are (English).
+Style: to the point, no reviewer names, no framing such as "found during review".

@@ -1,0 +1,9 @@
+#!/bin/bash
+# clean-report  (stdin: markdown report)  ->  the report without "### ..." sections that are empty (the header is dropped too).
+awk '
+  function flush() { if (hdr == "" || body ~ /[^[:space:]]/) printf "%s%s", hdr, body; hdr = ""; body = "" }
+  /^### / { flush(); hdr = $0 "\n"; next }
+  /^## /  { flush(); print; next }
+  { body = body $0 "\n" }
+  END { flush() }
+'

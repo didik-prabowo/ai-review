@@ -1,0 +1,11 @@
+#!/bin/bash
+# diff-lines  (stdin: unified diff)  ->  JSON array of "path:line" for every right-side (new) line that is in the diff.
+# Only these lines can take inline comments on GitHub.
+awk '
+  /^diff --git/ { inh=0; path=""; next }
+  /^\+\+\+ / { path = ($0 ~ /^\+\+\+ b\//) ? substr($0, 7) : ""; sub(/\t.*$/, "", path); next }
+  /^@@/ { match($0, /\+[0-9]+/); n = substr($0, RSTART+1, RLENGTH-1) + 0; inh=1; next }
+  inh && /^-/ { next }
+  inh && /^\\/ { next }
+  inh && path != "" { print path ":" n; n++ }
+' | jq -R -s 'split("\n") | map(select(length > 0))'

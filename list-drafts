@@ -1,0 +1,23 @@
+#!/bin/bash
+# list-drafts — my pending (draft) reviews that still wait for Submit, on any open PR that is review-requested to me, that I have
+# reviewed, or that this tool drafted (so a draft made by hand or by an interrupted run shows up too).
+# Prints tab separated lines: <pr> <created ISO> <review url> <title>, newest first. One GraphQL call.
+. "$(dirname "$0")/lib.sh"
+prs="$( { [ -f "$OUT/posted.jsonl" ] && jq -r 'select(.event=="draft")|.pr' "$OUT/posted.jsonl" | sort -un | tail -30; } || true )"
+q='query($o:String!,$r:String!,$me:String!,$a:String!,$b:String!){
+  a: search(query:$a, type:ISSUE, first:100){nodes{...F}}
+  b: search(query:$b, type:ISSUE, first:100){nodes{...F}}'
+if [ -n "$prs" ]; then
+  q+=' repository(owner:$o,name:$r){'
+  for p in $prs; do q+="p$p: pullRequest(number:$p){...F} "; done
+  q+='}'
+fi
+q+='}
+fragment F on PullRequest { number title state reviews(author:$me, states:PENDING, first:1){nodes{url createdAt}} }'
+base_q="repo:$REPO is:pr is:open"
+gh api graphql -f query="$q" -f o="${REPO%/*}" -f r="${REPO#*/}" -f me="$ME" \
+  -f a="$base_q review-requested:$ME" -f b="$base_q reviewed-by:$ME" </dev/null |
+  jq -r '[(.data.a.nodes // [])[], (.data.b.nodes // [])[], ((.data.repository // {}) | .[]?)]
+         | map(select(. != null and .number != null and .state == "OPEN" and (.reviews.nodes | length) > 0))
+         | unique_by(.number) | sort_by(.reviews.nodes[0].createdAt) | reverse | .[]
+         | [.number, .reviews.nodes[0].createdAt, .reviews.nodes[0].url, .title] | @tsv'

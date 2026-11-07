@@ -1,0 +1,30 @@
+#!/bin/bash
+# fetch-context <pr> <sha> <base>
+# For re-reviews: my unresolved review threads + the diff of commits pushed since my review.
+. "$(dirname "$0")/lib.sh"
+pr=$1 sha=$2 base=$3
+pfx="$(pfx "$pr" "$sha")"
+
+gh api graphql -F n="$pr" -f o="${REPO%/*}" -f r="${REPO#*/}" -f query='
+query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+  reviewThreads(first:100){nodes{id isResolved isOutdated path line
+    comments(first:1){nodes{author{login} body}}}}}}}' </dev/null |
+jq --arg me "$ME" '[.data.repository.pullRequest.reviewThreads.nodes[]
+  | select(.isResolved==false and .comments.nodes[0].author.login==$me)
+  | {id,path,line,isOutdated,comment:.comments.nodes[0].body}]' >"$pfx.threads.json"
+
+rm -f "$pfx.rebased"
+# The diff "since my review" can be far larger than the PR itself: the baseline is no longer an ancestor of head (rebase/force-push), or
+# the base branch was merged into the PR branch so the compare also contains other people's changes. In that case the full PR diff is used
+# against the base branch (which does not contain the base branch changes) and it is marked so the prompt adapts.
+diffof() { gh api "repos/$REPO/compare/$1...$sha" -H "Accept: application/vnd.github.diff" </dev/null; }   # <ref> -> diff up to head
+bref="$(gh pr view "$pr" --repo "$REPO" --json baseRefName -q .baseRefName </dev/null)"
+if [ "$(gh api "repos/$REPO/compare/$base...$sha" -q .status </dev/null 2>/dev/null || echo missing)" = ahead ]; then
+  diffof "$base" >"$pfx.delta.diff"
+  if [ "$(wc -c <"$pfx.delta.diff")" -gt $((MAX_DELTA_KB * 1024)) ]; then
+    diffof "$bref" >"$pfx.full.diff"
+    if [ "$(wc -c <"$pfx.full.diff")" -lt "$(wc -c <"$pfx.delta.diff")" ]; then mv "$pfx.full.diff" "$pfx.delta.diff"; touch "$pfx.rebased"; else rm -f "$pfx.full.diff"; fi
+  fi
+else
+  diffof "$bref" >"$pfx.delta.diff"; touch "$pfx.rebased"
+fi

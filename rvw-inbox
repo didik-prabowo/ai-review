@@ -1,0 +1,47 @@
+#!/bin/bash
+# rvw-inbox — orchestrator: list-prs -> review -> post, per PR.
+#   rvw-inbox                 every repo in repos/*.env
+#   REPO_CFG=myrepo rvw-inbox one repo          MAX_PR=2 rvw-inbox   CLAUDE_BIN=claude-xxx rvw-inbox
+# Config: config.env (global), repos/<name>.env (per repo). To add a repo: copy repos/_example.env.example.
+# One step only: REPO_CFG=myrepo ./list-prs | ./review <pr> <sha> [base] | ./post <pr> <sha>
+# Data (results, logs, state) lives in ./data/. To re-review a PR: rm data/state/<repo>/<PR#>
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ -z "${RVW_LOCKED:-}" ]; then   # one run at a time; a lock older than 6 hours is a crash leftover (> MAX_PR x TIMEOUT = 200 minutes per repo)
+  LOCK="$DIR/data/.lock"; mkdir -p "$DIR/data"
+  if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +360)" ]; then rmdir "$LOCK"; fi
+  mkdir "$LOCK" 2>/dev/null || { echo "another run is already in progress, skipping"; exit 0; }
+  trap 'rmdir "$LOCK"' EXIT; export RVW_LOCKED=1
+fi
+
+if [ -z "${REPO_CFG:-}" ]; then   # without REPO_CFG: run itself for every repo
+  for f in "$DIR"/repos/*.env; do REPO_CFG="$(basename "$f" .env)" "$0" "$@" || exit; done
+  exit
+fi
+
+export REPO_CFG
+. "$DIR/lib.sh"; export REPO ME
+echo "== $REPO_CFG ($REPO) =="
+find "$OUT" -name '*.log' -mtime +"$LOG_DAYS" -delete   # raw logs are large (tens of MB); the .json results stay
+
+fails=0; streak=()
+while read -r pr sha status base author opened title; do
+  echo "#$pr $status @$author (opened ${opened/_/ }) — $title — review running…"
+  ok=0 busy=0   # finish this PR first: repeat the review (with a pause) before moving on to the next PR
+  for try in $(seq 1 "$MAX_TRIES"); do
+    [ "$try" -gt 1 ] && { echo "#$pr retry ($try/$MAX_TRIES) in ${RETRY_WAIT}s…"; sleep "$RETRY_WAIT"; }
+    "$DIR/review" "$pr" "$sha" "$base" && rc=0 || rc=$?   # (set -e is on: capture the status instead of aborting)
+    [ "$rc" -eq 0 ] && { ok=1; break; }
+    [ "$rc" -eq 75 ] && { busy=1; break; }   # being reviewed by another process: skip, no failure counted
+  done
+  if [ "$busy" = 1 ]; then echo "#$pr is being reviewed elsewhere, skipped"; continue; fi
+  if [ "$ok" = 1 ] && "$DIR/post" -e "${POST_EVENT:-draft}" "$pr" "$sha"; then
+    fails=0; streak=(); rm -f "$STATE/$pr.fails"
+  else
+    echo "#$pr skipped"; fails=$((fails+1)); streak+=("$pr $sha"); failbump "$pr" "$sha" 1
+    if [ "$fails" -ge 2 ]; then   # 2 consecutive failures = probably the AI gateway is down, not the PR's fault
+      for x in "${streak[@]}"; do read -r p s <<<"$x"; failbump "$p" "$s" -1; done   # batalkan hitungannya
+      echo "run stopped: 2 consecutive failures"; exit 2
+    fi
+  fi
+done < <("$DIR/list-prs" | head -n "$MAX_PR")
