@@ -20,11 +20,11 @@ How to run the skill: follow it exactly as written, step by step.
 
 Write the final result ONLY as JSON to the file @RES@, with the Write tool (never build it with a script or by redirecting output), shaped like:
 {"report":"the review report in markdown, following the template below (without the RULES comment block)",
- "findings":[{"path":"file","line":<line number in the HEAD version, right side of the diff>,"severity":"blocker|major|minor","body":"comment","confidence":0-100}],
+ "findings":[{"path":"file","line":<line number in the HEAD version, right side of the diff>,"severity":"blocker|major|minor","body":"comment","confidence":0-100,"ref":<number of its entry in the report's Findings list>}],
  "threads":[{"id":"<thread id>","status":"fixed|partial|open","evidence":"file:line or commit"}]}
 
 Give a low confidence to findings you are unsure about.
-In the report, write the location of every finding as `path:line` in backticks, exactly the path and line of its entry in "findings" (one location per finding): the posting step uses it to mark which findings also became comments on the code lines.
+Number the entries of the report's Findings list 1, 2, 3, ... and give each finding in "findings" a "ref" equal to the number of its entry in that list (one entry per finding): the posting step uses it to mark which findings also became comments on the code lines. Also write the location of every finding as `path:line` in backticks, exactly the path and line of its entry in "findings".
 "threads" is only for a re-review: use the ids exactly as they appear in the threads file named below. For a first review, or for any id that is not in that file, leave "threads" as [] (never put comment ids or numbers you find elsewhere in it).
 "severity" is the same level the report template gives that finding (Blocker, Major or Minor); do not repeat the level inside "body", it is added when posting.
 
