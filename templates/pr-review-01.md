@@ -22,9 +22,9 @@
 
 <!-- Urut by leverage; yang dikonfirmasi ≥2 reviewer disebut duluan; maks ~5 butir.
      Satu temuan = satu calon perbaikan konkret + file:line. -->
-1. **🔴 Blocker** — <harus berubah sebelum merge; wajib saran fix>
-2. **🟠 Major** — <harus diperbaiki, boleh lewat follow-up>
-3. **🔵 Minor** — <nit; kalau cuma ini, pertimbangkan tak perlu disebut>
+- **🔴 Blocker** — <harus berubah sebelum merge; wajib saran fix>
+- **🟠 Major** — <harus diperbaiki, boleh lewat follow-up>
+- **🔵 Minor** — <nit; kalau cuma ini, pertimbangkan tak perlu disebut>
 
 ### 💡 Suggestions
 

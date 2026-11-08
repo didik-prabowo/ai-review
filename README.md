@@ -193,8 +193,8 @@ average per review: input 682.0K, output 136.5K, cache-read 9.56M, est. 7.93 USD
   everything goes to the body. `plain` is not affected.
 - **Severity labels.** The AI gives every finding a severity (`blocker`, `major` or `minor`); `post` puts it in front of the
   comment as a bold label (`**Major:** ...`). A result without the field is posted as it is.
-- **Inline marks in the body.** In the review modes each numbered item of the report's Findings list that is also an inline
-  comment gets a ` 💬 inline` mark (matched by the finding's `ref`, its number in that list, else by its `` `path:line` `` location), and a note under
+- **Inline marks in the body.** In the review modes each bullet of the report's Findings list that is also an inline
+  comment gets a ` 💬 inline` mark (matched by its `` `path:line` `` location), and a note under
   the Findings heading says how many of the report's findings are marked on their code lines; the others are only in the body. A finding outside the PR diff cannot be an
   inline comment, so it stays in the report like every other finding.
 - **Replies to old threads** are only sent for threads that `fetch-context` saved for that commit (`<sha8>.threads.json`) and
