@@ -195,9 +195,8 @@ average per review: input 682.0K, output 136.5K, cache-read 9.56M, est. 7.93 USD
   comment as a bold label (`**Major:** ...`). A result without the field is posted as it is.
 - **Inline marks in the body.** In the review modes each numbered item of the report's Findings list that is also an inline
   comment gets a ` 💬 inline` mark (matched by its `` `path:line` `` location), and a note under the Findings heading says how
-  many findings are marked on their code lines and how many are only in the body. Findings outside the diff are listed at the
-  end as permalinks, under their own `### 📎 Outside the diff` heading (without it they would join the list above, such as
-  **Not reviewed**, and Markdown would space out that whole list).
+  many findings are marked on their code lines and how many are only in the body. A finding outside the PR diff cannot be an
+  inline comment, so it stays in the report like every other finding.
 - **Replies to old threads** are only sent for threads that `fetch-context` saved for that commit (`<sha8>.threads.json`) and
   that the AI marked as fixed with evidence; an unknown thread id is ignored, so it can never abort a post. A failed reply is a
   warning, not an error.
@@ -453,7 +452,7 @@ files), then run `REPO_CFG=<name> rvw review <pr>` once before including it in `
 | `blocked: review may only read (...)` | The guard stopped a write attempt by the AI. Once or twice is normal; the review continues |
 | PR missing from `list-prs` | Nobody requested your review and `INCLUDE_UNREQUESTED` is `0`, handled at that commit (`data/state/<repo>/<pr>`, or your latest comment/review is at the head), author not in `TEAM_AUTHORS`, you have a pending review on it, or it is a draft PR |
 | PR is `NEW` but you already commented | Only reviews, comments, and posts under your login count. Check with `gh api repos/OWNER/REPO/issues/<pr>/comments` |
-| Inline comments missing, findings in the body | The finding's line is outside the PR diff. A note `N temuan di luar diff` is printed when it happens |
+| Inline comments missing, findings in the body | The finding's line is outside the PR diff. A note on stderr says how many when it happens |
 | Cannot discard a pending review in the UI | Delete it via the API: `gh api -X DELETE repos/OWNER/REPO/pulls/<pr>/reviews/<review-id>` (find the id with `gh api repos/OWNER/REPO/pulls/<pr>/reviews`) |
 | The REST API shows 0 comments for a pending review | Pending inline comments are not listed by REST. Use GraphQL (`reviews(states: PENDING)`) or look in the UI |
 | `auto` posted a comment, not an approve | See the reason printed on stderr: verdict not ✅, new commit, conflict, or CI not green |

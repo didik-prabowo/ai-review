@@ -67,16 +67,16 @@ else
   valid="$(gh api "repos/$REPO/compare/$bref...$sha" -H 'Accept: application/vnd.github.diff' </dev/null | "$DIR/diff-lines")"
   inline="$(jq --argjson v "$valid" '[.[]|select(((.path+":"+(.line|tostring)) as $k | $v|index($k)) != null)]' <<<"$findings")"
   rest="$(jq --argjson v "$valid" '[.[]|select(((.path+":"+(.line|tostring)) as $k | $v|index($k)) == null)]' <<<"$findings")"
-  [ "$(jq length <<<"$rest")" = 0 ] || echo "#$pr: $(jq length <<<"$rest") finding(s) outside the diff, moved into the body" >&2
+  [ "$(jq length <<<"$rest")" = 0 ] || echo "#$pr: $(jq length <<<"$rest") finding(s) outside the diff: not inline, only in the report" >&2
   # mark each numbered finding of the report that is also a comment on its code line ("💬 inline", matched by its `path:line`), and say so right
   # under the Findings heading too (the note stays correct when a finding's location is written differently and so gets no mark)
-  body="$(jq -nr --arg u "https://github.com/$REPO" --arg sha "$sha" --argjson o "$rest" --arg rep "$report" --argjson ni "$(jq length <<<"$inline")" --argjson no "$(jq length <<<"$rest")" --argjson ik "$(jq -c '[.[] | {p: .path, l: .line}]' <<<"$inline")" \
+  body="$(jq -nr --arg u "https://github.com/$REPO" --arg sha "$sha" --arg rep "$report" --argjson ni "$(jq length <<<"$inline")" --argjson no "$(jq length <<<"$rest")" --argjson ik "$(jq -c '[.[] | {p: .path, l: .line}]' <<<"$inline")" \
     '(if $no == 0 then "_\($ni) temuan di bawah ini juga ditandai langsung di baris kodenya (tab Files changed)._"
-      else "_\($ni) dari \($ni + $no) temuan di bawah ini juga ditandai langsung di baris kodenya (tab Files changed). \($no) lainnya ada di luar diff PR, jadi hanya tertulis di sini dan ditautkan di akhir laporan._" end) as $note
+      else "_\($ni) dari \($ni + $no) temuan di bawah ini juga ditandai langsung di baris kodenya (tab Files changed). \($no) lainnya ada di luar diff PR, jadi hanya tertulis di sini._" end) as $note
      | ($rep | split("\n") | map(if test("^[0-9]+\\. ") and (. as $l | [$l | match("`([^`:]+):([0-9]+)(?:-([0-9]+))?`"; "g").captures | map(.string)] | any(.[]; . as $c | any($ik[]; .p == $c[0] and ($c[1] | tonumber) <= .l and .l <= (($c[2] // $c[1]) | tonumber)))) then . + " 💬 inline" else . end) | join("\n")) as $rm
      | (if $ni == 0 then $rep
         elif ($rm | test("(^|\n)### [^\n]*Findings")) then ($rm | sub("(?<h>(^|\n)### [^\n]*Findings[^\n]*\n)"; "\(.h)\n\($note)\n"))
-        else $rm + "\n\n" + $note end) + (if ($o|length) > 0 then "\n\n### 📎 Outside the diff\n\n" + ([$o[]|"- [`\(.path):\(.line)`](\($u)/blob/\($sha)/\(.path)#L\(.line)) \(.body)"]|join("\n")) else "" end)')"
+        else $rm + "\n\n" + $note end)')"
   if [ "$dry" = 1 ]; then dry_summary "$(jq length <<<"$inline")" "$(jq length <<<"$rest")"; exit 0; fi
   # GitHub allows one pending review per user per PR: a second one is refused with a bare 422, so say what is wrong before trying
   pend="$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" </dev/null | jq -rs --arg me "$ME" 'add | map(select(.user.login == $me and .state == "PENDING")) | last | .id // empty')"
