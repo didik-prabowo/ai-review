@@ -292,7 +292,7 @@ inbox_form() {   # one centred form with two dropdowns (post mode, max PRs) and 
   local E=$'\033' RS=$'\033[0m' DIM=$'\033[2m' B=$'\033[1m' BC=$'\033[38;5;67m' SKY='48;2;137;220;235'
   local modes nums mi=0 ni=0 f=0 open=-1 oi=0 key k k2 rows cols w=76 t l r=0 m n d warn q x cnt fr0 fr1
   modes=($(printf '%s\n' "${POST_EVENT:-draft}" draft comment approve request-changes auto | awk '!seen[$0]++'))
-  nums=($(printf '%s\n' "$MAX_PR" 1 2 3 5 10 | awk '!seen[$0]++' | sort -n))
+  nums=($(printf '%s\n' "$MAX_PR" 1 2 3 5 10 15 | awk '!seen[$0]++' | sort -n))
   for x in "${!nums[@]}"; do [ "${nums[$x]}" = "$MAX_PR" ] && ni=$x; done
   q="$(cat "$CACHE" 2>/dev/null | wc -l | tr -d ' ')"
   read -r rows cols < <(stty size </dev/tty 2>/dev/null); rows=${rows:-30}; cols=${cols:-100}
