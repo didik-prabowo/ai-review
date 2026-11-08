@@ -21,6 +21,8 @@ fi
 
 export REPO_CFG
 . "$DIR/lib.sh"; export REPO ME
+# keep the Mac awake while this run lives (INBOX_KEEP_AWAKE=false turns it off); caffeinate -w ends by itself when this process ends
+case "${INBOX_KEEP_AWAKE:-true}" in false|0|no|off) ;; *) command -v caffeinate >/dev/null && { caffeinate -i -w $$ >/dev/null 2>&1 & } ;; esac
 echo "== $REPO_CFG ($REPO) =="
 find "$OUT" -name '*.log' -mtime +"$LOG_DAYS" -delete   # raw logs are large (tens of MB); the .json results stay
 

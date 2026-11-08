@@ -428,6 +428,7 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 | `MIN_CONF` | `90` | Only findings with confidence >= this are posted |
 | `TEMPLATE` | `templates/pr-review-01.md` | Report format, relative to the tool folder |
 | `TEAM_AUTHORS` | per repo | GitHub logins (lowercase) whose PRs are reviewed; empty means all authors |
+| `INBOX_KEEP_AWAKE` | `true` | `true` (or empty): `rvw-inbox` keeps the Mac from sleeping while it runs (macOS `caffeinate -i`, ends with the run; closing the lid still sleeps it). `false`: do not |
 | `INCLUDE_UNREQUESTED` | `0` | `1`: also queue the open PRs of every `TEAM_AUTHORS` login when nobody requested your review, for repos where review is not always requested. Needs `TEAM_AUTHORS`; costs one extra GitHub search per author. `MAX_PR` still caps what `rvw inbox` takes |
 | `AUTO_REQUIRED_CHECK_PIPELINE_STATUS` | `true` | `true` (or empty): `auto` and `submit auto` approve only when CI passed. `false`: CI status is not looked at, for repos where CI does not gate the merge. The verdict, the reviewed commit and `MERGEABLE` are still required |
 | `REVIEW_SKILL` | per repo | Skill name, or a skill folder path relative to `TARGET` |
