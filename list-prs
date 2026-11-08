@@ -12,6 +12,16 @@ if [ "${1:-}" = -p ]; then   # human-readable view: #PR (link to GitHub)  STATUS
     printf "%s%s%-8s %s  @%-18s %s\n", n, pad, $3, o, $5, t }'; exit
 fi
 
+# OPENED_SINCE: PRs opened before this are not queued (for a repo you joined later). YYYY-MM-DD, or Nd = the last N days.
+since=""
+case "${OPENED_SINCE:-}" in
+  "") ;;
+  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) date -j -f %Y-%m-%d "$OPENED_SINCE" >/dev/null 2>&1 && since="$OPENED_SINCE" ;;
+  [0-9]*d) since="$(date -u -v-"${OPENED_SINCE%d}"d +%Y-%m-%d 2>/dev/null)" ;;
+esac
+# an unreadable value must not silently queue every old PR (each review costs tokens)
+if [ -n "${OPENED_SINCE:-}" ] && [ -z "$since" ]; then echo "OPENED_SINCE must be YYYY-MM-DD or Nd (for example 14d), got: $OPENED_SINCE" >&2; exit 1; fi
+
 # One GraphQL query for all PRs (review requested from me or reviewed by me) with my reviews and comments,
 # so there is no call per PR (it used to take ~55 s for 18 PRs). Max 100 PRs per search.
 base_q="repo:$REPO is:pr is:open draft:false"
@@ -51,6 +61,7 @@ jq -r --arg me "$ME" '[.data[].nodes[]] | unique_by(.number) | sort_by(.number) 
 while IFS=$'\t' read -r pr sha author created pend mycommit at title; do
   opened="$(date -r "$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$created" +%s)" '+%Y-%m-%d_%H:%M')"   # waktu lokal; _ = pengganti spasi
   [ "$author" = "$ME" ] && continue
+  [ -n "$since" ] && [[ "$created" < "$since" ]] && continue   # created is UTC ISO, so a string compare against YYYY-MM-DD orders by day
   # outside the team: not reviewed even if requested from me
   [ -n "$TEAM_AUTHORS" ] && [[ " $TEAM_AUTHORS " != *" $(tr A-Z a-z <<<"$author") "* ]] && continue
   [ "$(cat "$STATE/$pr" 2>/dev/null)" = "$sha" ] && continue

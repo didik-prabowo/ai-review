@@ -428,6 +428,7 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 | `TEMPLATE` | `templates/pr-review-01.md` | Report format, relative to the tool folder |
 | `TEAM_AUTHORS` | per repo | GitHub logins (lowercase) whose PRs are reviewed; empty means all authors |
 | `INBOX_KEEP_AWAKE` | `true` | `true` (or empty): `rvw-inbox` keeps the Mac from sleeping while it runs (macOS `caffeinate -i`, ends with the run; closing the lid still sleeps it). `false`: do not |
+| `OPENED_SINCE` | empty | Do not queue PRs opened before this date: `YYYY-MM-DD`, or `Nd` for the last N days. For a repo you joined later; set it per repo. An unreadable value stops `list-prs` instead of queueing everything |
 | `INCLUDE_UNREQUESTED` | `0` | `1`: also queue the open PRs of every `TEAM_AUTHORS` login when nobody requested your review, for repos where review is not always requested. Needs `TEAM_AUTHORS`; costs one extra GitHub search per author. `MAX_PR` still caps what `rvw inbox` takes |
 | `AUTO_REQUIRED_CHECK_PIPELINE_STATUS` | `true` | `true` (or empty): `auto` and `submit auto` approve only when CI passed. `false`: CI status is not looked at, for repos where CI does not gate the merge. The verdict, the reviewed commit and `MERGEABLE` are still required |
 | `REVIEW_SKILL` | per repo | Skill name, or a skill folder path relative to `TARGET` |
@@ -450,7 +451,7 @@ files), then run `REPO_CFG=<name> rvw review <pr>` once before including it in `
 |---|---|
 | `no valid JSON result` | The AI did not write a result (asked a question, errored, or timed out). Read `data/out/<repo>/<pr>/<sha8>.log` |
 | `blocked: review may only read (...)` | The guard stopped a write attempt by the AI. Once or twice is normal; the review continues |
-| PR missing from `list-prs` | Nobody requested your review and `INCLUDE_UNREQUESTED` is `0`, handled at that commit (`data/state/<repo>/<pr>`, or your latest comment/review is at the head), author not in `TEAM_AUTHORS`, you have a pending review on it, or it is a draft PR |
+| PR missing from `list-prs` | Nobody requested your review and `INCLUDE_UNREQUESTED` is `0`, handled at that commit (`data/state/<repo>/<pr>`, or your latest comment/review is at the head), author not in `TEAM_AUTHORS`, opened before `OPENED_SINCE`, you have a pending review on it, or it is a draft PR |
 | PR is `NEW` but you already commented | Only reviews, comments, and posts under your login count. Check with `gh api repos/OWNER/REPO/issues/<pr>/comments` |
 | Inline comments missing, findings in the body | The finding's line is outside the PR diff. A note on stderr says how many when it happens |
 | Cannot discard a pending review in the UI | Delete it via the API: `gh api -X DELETE repos/OWNER/REPO/pulls/<pr>/reviews/<review-id>` (find the id with `gh api repos/OWNER/REPO/pulls/<pr>/reviews`) |
