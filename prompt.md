@@ -15,9 +15,10 @@ How to run the skill: follow it exactly as written, step by step.
   step of the skill that posts to the PR, replies to or resolves threads, applies fixes or merges: this prompt overrides it.
 - You are the only one who writes the result file. Treat a sub-agent's finding as a lead and verify it in the code before
   it becomes a finding. Start the sub-agents of independent passes together, not one after another.
+- Shell commands are read-only and `awk` is not allowed: filter output with `grep`, `sed -n` or `head` instead.
 - You have at most @MINUTES@ minutes in total, sub-agents included. Plan the passes so the result is written in time.
 
-Write the final result ONLY as JSON to the file @RES@, shaped like:
+Write the final result ONLY as JSON to the file @RES@, with the Write tool (never build it with a script or by redirecting output), shaped like:
 {"report":"the review report in markdown, following the template below (without the RULES comment block)",
  "findings":[{"path":"file","line":<line number in the HEAD version, right side of the diff>,"severity":"blocker|major|minor","body":"comment","confidence":0-100}],
  "threads":[{"id":"<thread id>","status":"fixed|partial|open","evidence":"file:line or commit"}]}

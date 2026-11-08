@@ -85,6 +85,8 @@ guard=(perl -e 'alarm shift; exec @ARGV' "$TIMEOUT")   # macOS has no `timeout`;
 # technical guard: a hook rejects `gh` commands that write to GitHub (allowedTools alone allows `gh api` with any method)
 settings='{"hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|NotebookEdit","hooks":[{"type":"command","command":"'"$DIR"'/guard-gh"}]}]}}'
 tools="Read,Grep,Glob,Write,Skill,Agent,Task,Bash(gh api:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(git show:*),Bash(git fetch:*)"
+# read-only git in the PR checkout, plain or as `git -C <checkout> ...` (the rule is a prefix match, so each spelling needs its own entry; a denied command costs a retry)
+for c in diff log ls-tree grep merge-tree rev-parse cat-file show fetch; do tools="$tools,Bash(git $c:*),Bash(git -C $wt $c:*),Bash(git -C $cwd $c:*)"; done
 if [ "$cg" = 1 ]; then tools="$tools,mcp__codegraph__codegraph_explore,Bash(codegraph explore:*),Bash(codegraph query:*),Bash(codegraph node:*)"; fi
 if [ -n "$ref" ]; then
   for c in show log grep ls-tree cat-file; do tools="$tools,Bash(git -C $REFERENCE_DIR $c:*)"; done
