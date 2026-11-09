@@ -30,24 +30,43 @@ fails=0; streak=()
 # the PRs this run will take, announced up front (the TUI shows them as an inbox run table)
 plan="$("$DIR/list-prs" | head -n "$MAX_PR")" || plan=""
 echo "plan ($(sed '/^$/d' <<<"$plan" | wc -l | tr -d ' ')): $(sed '/^$/d' <<<"$plan" | awk '{printf "#%s ", $1}')"
-while read -r pr sha status base author opened title; do
-  t0=$SECONDS
+one() {   # review + post one PR (runs in a background subshell); exit 0 = done or busy, 1 = failed
+  local pr=$1 sha=$2 status=$3 base=$4 author=$5 opened=$6 title=$7 t0=$SECONDS try rc ok=0 busy=0
   echo "#$pr $status @$author (opened ${opened/_/ }) — $title — review running…"
-  ok=0 busy=0   # finish this PR first: repeat the review (with a pause) before moving on to the next PR
-  for try in $(seq 1 "$MAX_TRIES"); do
+  for try in $(seq 1 "$MAX_TRIES"); do   # finish this PR first: repeat the review (with a pause) before moving on
     [ "$try" -gt 1 ] && { echo "#$pr retry ($try/$MAX_TRIES) in ${RETRY_WAIT}s…"; sleep "$RETRY_WAIT"; }
     "$DIR/review" "$pr" "$sha" "$base" && rc=0 || rc=$?   # (set -e is on: capture the status instead of aborting)
     [ "$rc" -eq 0 ] && { ok=1; break; }
     [ "$rc" -eq 75 ] && { busy=1; break; }   # being reviewed by another process: skip, no failure counted
   done
-  if [ "$busy" = 1 ]; then echo "#$pr is being reviewed elsewhere, skipped"; echo "#$pr took $((SECONDS - t0))s"; continue; fi
+  if [ "$busy" = 1 ]; then echo "#$pr is being reviewed elsewhere, skipped"; echo "#$pr took $((SECONDS - t0))s"; return 0; fi
   if [ "$ok" = 1 ] && "$DIR/post" -e "${POST_EVENT:-draft}" "$pr" "$sha"; then
-    fails=0; streak=(); rm -f "$STATE/$pr.fails"; echo "#$pr took $((SECONDS - t0))s"
+    rm -f "$STATE/$pr.fails"; echo "#$pr took $((SECONDS - t0))s"
   else
-    echo "#$pr skipped"; echo "#$pr took $((SECONDS - t0))s"; fails=$((fails+1)); streak+=("$pr $sha"); failbump "$pr" "$sha" 1
-    if [ "$fails" -ge 2 ]; then   # 2 consecutive failures = probably the AI gateway is down, not the PR's fault
-      for x in "${streak[@]}"; do read -r p s <<<"$x"; failbump "$p" "$s" -1; done   # batalkan hitungannya
-      echo "run stopped: 2 consecutive failures"; exit 2
-    fi
+    echo "#$pr skipped"; echo "#$pr took $((SECONDS - t0))s"; failbump "$pr" "$sha" 1; return 1
   fi
+}
+
+# up to MAX_PARALLEL reviews at once (each PR has its own worktree and lock); MAX_PARALLEL=1 = one after the other
+pids=(); prs=(); stop=0
+reap() {   # collect the finished jobs; 2 consecutive failures = probably the AI gateway is down, not the PR's fault
+  local i keep_p=() keep_x=() rc p s
+  for i in ${pids[@]+"${!pids[@]}"}; do
+    if kill -0 "${pids[$i]}" 2>/dev/null; then keep_p+=("${pids[$i]}"); keep_x+=("${prs[$i]}"); continue; fi
+    wait "${pids[$i]}" && rc=0 || rc=$?
+    if [ "$rc" -eq 0 ]; then fails=0; streak=()
+    else fails=$((fails+1)); streak+=("${prs[$i]}"); [ "$fails" -ge 2 ] && stop=1; fi
+  done
+  pids=(${keep_p[@]+"${keep_p[@]}"}); prs=(${keep_x[@]+"${keep_x[@]}"})
+}
+while read -r pr sha status base author opened title; do
+  while :; do reap; [ "$stop" = 1 ] || [ "${#pids[@]}" -lt "${MAX_PARALLEL:-1}" ] && break; sleep 2; done
+  [ "$stop" = 1 ] && break
+  one "$pr" "$sha" "$status" "$base" "$author" "$opened" "$title" &
+  pids+=($!); prs+=("$pr $sha")
 done < <(printf '%s\n' "$plan" | sed '/^$/d')
+while [ "${#pids[@]}" -gt 0 ]; do reap; sleep 2; done   # let the running reviews finish
+if [ "$stop" = 1 ]; then
+  for x in "${streak[@]}"; do read -r p s <<<"$x"; failbump "$p" "$s" -1; done   # cancel the count
+  echo "run stopped: 2 consecutive failures"; exit 2
+fi
