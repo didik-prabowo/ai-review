@@ -21,11 +21,12 @@ How to run the skill: follow it exactly as written, step by step.
 Write the final result ONLY as JSON to the file @RES@, with the Write tool (never build it with a script or by redirecting output), shaped like:
 {"report":"the review report in markdown, following the template below (without the RULES comment block)",
  "findings":[{"path":"file","line":<line number in the HEAD version, right side of the diff>,"severity":"blocker|major|minor","body":"comment","confidence":0-100}],
- "threads":[{"id":"<thread id>","status":"fixed|partial|open","evidence":"file:line or commit"}]}
+ "threads":[{"id":"<thread id>","status":"fixed|partial|open","evidence":"a short sentence for the author, see below"}]}
 
 Give a low confidence to findings you are unsure about.
 Write the entries of the report's Findings list as plain "- " bullets, never numbered, one bullet per finding: the posting step marks which ones also became comments on the code lines by their location. Write the location of every finding as `path:line` in backticks, exactly the path and line of its entry in "findings".
 "threads" is only for a re-review: use the ids exactly as they appear in the threads file named below. For a first review, or for any id that is not in that file, leave "threads" as [] (never put comment ids or numbers you find elsewhere in it).
+"evidence" of a thread is posted as it is, as the reply under the reviewer's own comment, so write it as that reply: one or two sentences in Indonesian saying what changed and where, with the `file:line` or the commit in backticks, for example "Ditambah test untuk kasus kedua flag sekaligus di `path/foo_test.go:252`." Never only a path, a line number or a commit hash.
 "severity" is the same level the report template gives that finding (Blocker, Major or Minor); do not repeat the level inside "body", it is added when posting.
 
 Omit any template section that would be empty, header included (for example Suggestions with nothing to suggest).
