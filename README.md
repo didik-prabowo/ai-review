@@ -90,7 +90,7 @@ The first line it prints says what it decided, for example `#2017 commit 4b1e90c
 current head is already handled, a manual run still does a full review (`list-prs` would have skipped that PR).
 
 `VERBOSE=1` shows every AI step live, with sub-agent steps indented under their parent. Without it the output only goes to
-the log. A review can take up to `TIMEOUT` (40 minutes by default). The result is written to
+the log. A review can take up to `TIMEOUT` (60 minutes by default). The result is written to
 `data/out/<repo>/<pr>/<sha8>.json` (`sha8` = first 8 characters of the commit). Inspect it before posting:
 
 ```bash
@@ -419,7 +419,7 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 | Variable | Default | Meaning |
 |---|---|---|
 | `CLAUDE_BIN` | `claude` | AI CLI to run |
-| `TIMEOUT` | `2400` | Max seconds for one review before the AI is killed |
+| `TIMEOUT` | `3600` | Max seconds for one review before the AI is killed |
 | `MAX_TRIES` | `2` | Review attempts per PR before moving on to the next PR |
 | `RETRY_WAIT` | `60` | Seconds to wait between attempts |
 | `MAX_FAILS` | `2` | A PR that fails this many times at the same commit is skipped until a new commit |
@@ -503,7 +503,7 @@ data/              created automatically:
 ## Known issues
 
 - **No scheduler.** Runs start from the TUI (`i`) or by hand; a timer was removed because it was never tested.
-- **Multi-agent reviews take longer and cost more.** They share the single `TIMEOUT` (40 minutes by default). To see whether a
+- **Multi-agent reviews take longer and cost more.** They share the single `TIMEOUT` (60 minutes by default). To see whether a
   run really used sub-agents: `jq -r 'select(.type=="assistant")|.message.content[]?|select(.type=="tool_use")|.name' data/out/<repo>/<pr>/<sha8>.log | sort | uniq -c`
   and look for `Agent` or `Task`.
 - **The AI is not limited to the `--allowedTools` list in practice**: your own Claude permissions also apply, so it may run
