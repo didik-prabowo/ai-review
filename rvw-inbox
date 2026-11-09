@@ -7,8 +7,8 @@
 # Data (results, logs, state) lives in ./data/. To re-review a PR: rm data/state/<repo>/<PR#>
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-if [ -z "${RVW_LOCKED:-}" ]; then   # one run at a time; a lock older than 6 hours is a crash leftover (> MAX_PR x TIMEOUT = 200 minutes per repo)
-  LOCK="$DIR/data/.lock"; mkdir -p "$DIR/data"
+if [ -z "${RVW_LOCKED:-}" ]; then   # one run at a time per repo (all repos at once without REPO_CFG); a lock older than 6 hours is a crash leftover (> MAX_PR x TIMEOUT = 200 minutes per repo)
+  LOCK="$DIR/data/.lock${REPO_CFG:+-$REPO_CFG}"; mkdir -p "$DIR/data"
   if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +360)" ]; then rmdir "$LOCK"; fi
   mkdir "$LOCK" 2>/dev/null || { echo "another run is already in progress, skipping"; exit 0; }
   trap 'rmdir "$LOCK"' EXIT; export RVW_LOCKED=1
