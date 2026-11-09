@@ -1,0 +1,190 @@
+#!/bin/bash
+# schedule on  (--repo NAME | --all [--except A,B]) [--every MIN] [--mode MODE] [--max N] [--parallel N]
+# schedule off [--repo NAME | --all]      without an argument: every timer of this tool
+# schedule pause|resume (--repo NAME | --all)   a paused timer keeps its settings and does not run
+# schedule status          the same as a table; `schedule list` is the tab separated form (name, state, minutes, mode, max, parallel, except)
+# One timer per name: a repo (runs rvw-inbox for it) or `all` (every repo in repos/ except the --except list, each in its own
+# process). The settings live in the timer itself, not in a repo file. Defaults come from SCHEDULE_* in config.env.
+#   macOS: one LaunchAgent per timer (it runs in your login session, so gh can read its token from the keychain; cron cannot)
+#   Linux: one crontab line per timer
+# The job gets its own PATH (launchd and cron start with an almost empty one): the folders of gh, jq, git and CLAUDE_BIN.
+# A tick that finds a run in progress is skipped by the lock in rvw-inbox, so a slow review never overlaps the next tick.
+set -eu
+DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$DIR/config.env"
+PREFIX=local.ai-review.inbox          # LaunchAgent label: $PREFIX.<name>  (an older install used $PREFIX alone)
+AGENTS="$HOME/Library/LaunchAgents"
+TAG="# ai-review inbox"               # crontab line ends with "$TAG:<name>"  (an older install ended with "$TAG")
+PAUSED="#paused# "                    # a paused cron line starts with this
+LOG="$DIR/data/schedule.log"
+mac=0; [ "$(uname)" = Darwin ] && mac=1
+
+die() { echo "$*" >&2; exit 64; }
+usage() { die "usage: schedule on (--repo NAME | --all [--except A,B]) [--every MIN] [--mode MODE] [--max N] [--parallel N]
+       schedule off [--repo NAME | --all]
+       schedule pause|resume (--repo NAME | --all)
+       schedule status"; }
+
+path_value() {
+  local p="" t d
+  for t in gh jq git "${CLAUDE_BIN%% *}"; do
+    d="$(command -v "$t")" || { echo "not found in PATH: $t" >&2; return 1; }
+    d="$(dirname "$d")"
+    case ":$p:" in *":$d:"*) ;; *) p="$p:$d" ;; esac
+  done
+  echo "${p#:}:/usr/bin:/bin"
+}
+cron_drop() { { crontab -l 2>/dev/null | grep -v -E "$1" || true; } | crontab -; }   # lines matching $1 go, the rest stays
+agent_file() { if [ -n "$1" ]; then echo "$AGENTS/$PREFIX.$1.plist"; else echo "$AGENTS/$PREFIX.plist"; fi; }   # "" = the older install
+agent_off() {
+  local f; f="$(agent_file "$1")"
+  [ -e "$f" ] || return 0
+  launchctl unload "$f" 2>/dev/null || true; rm -f "$f"
+}
+
+# timers, one per line: name|minutes|mode|max|except|state|parallel   (name "-" = the older install; state active or paused)
+timers() {
+  if [ "$mac" = 1 ]; then
+    local f b n
+    for f in "$AGENTS/$PREFIX".plist "$AGENTS/$PREFIX".*.plist; do
+      [ -e "$f" ] || continue
+      b="$(basename "$f" .plist)"; n="${b#"$PREFIX"}"; n="${n#.}"
+      s="$(sed -n 's|.*<key>StartInterval</key><integer>\([^<]*\)</integer>.*|\1|p' "$f")"
+      st=active; launchctl list 2>/dev/null | grep -q -F "$b" || st=paused   # unloaded = paused
+      printf '%s|%s|%s|%s|%s|%s|%s\n' "${n:--}" "$(( ${s:-0} / 60 ))" \
+        "$(sed -n 's|.*<key>POST_EVENT</key><string>\([^<]*\)</string>.*|\1|p' "$f")" \
+        "$(sed -n 's|.*<key>MAX_PR</key><string>\([^<]*\)</string>.*|\1|p' "$f")" \
+        "$(sed -n 's|.*<key>SCHEDULE_EXCEPT</key><string>\([^<]*\)</string>.*|\1|p' "$f")" "$st" \
+        "$(sed -n 's|.*<key>MAX_PARALLEL</key><string>\([^<]*\)</string>.*|\1|p' "$f")"
+    done
+  else
+    crontab -l 2>/dev/null | grep -F "$TAG" | while IFS= read -r l; do
+      st=active; case "$l" in "$PAUSED"*) st=paused; l="${l#"$PAUSED"}" ;; esac
+      case "$l" in *"$TAG:"*) n="${l##*"$TAG:"}" ;; *) n=- ;; esac
+      m="$(sed -n 's|^\*/\([0-9]*\) .*|\1|p' <<<"$l")"; [ -n "$m" ] || m=$(( $(sed -n 's|^0 \*/\([0-9]*\) .*|\1|p' <<<"$l") * 60 ))
+      printf '%s|%s|%s|%s|%s|%s|%s\n' "$n" "$m" \
+        "$(sed -n 's|.* POST_EVENT=\([^ ]*\).*|\1|p' <<<"$l")" "$(sed -n 's|.* MAX_PR=\([^ ]*\).*|\1|p' <<<"$l")" \
+        "$(sed -n 's|.* SCHEDULE_EXCEPT=\([^ ]*\).*|\1|p' <<<"$l")" "$st" "$(sed -n 's|.* MAX_PARALLEL=\([^ ]*\).*|\1|p' <<<"$l")"
+    done
+  fi
+}
+
+# `schedule run`: what the "all" timer starts. Every repo not in SCHEDULE_EXCEPT, each as its own rvw-inbox (own lock).
+if [ "${1:-}" = run ]; then
+  for f in "$DIR"/repos/*.env; do
+    [ -e "$f" ] || continue
+    n="$(basename "$f" .env)"
+    case ",${SCHEDULE_EXCEPT:-}," in *",$n,"*) continue ;; esac
+    REPO_CFG="$n" "$DIR/rvw-inbox" &
+  done
+  wait
+  exit 0
+fi
+
+cmd="${1:-status}"; [ $# -gt 0 ] && shift
+name=""; except=""; every="$SCHEDULE_MIN"; mode="$SCHEDULE_EVENT"; max="$SCHEDULE_MAX_PR"; par="$MAX_PARALLEL"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo)   [ -z "$name" ] || die "give either --repo or --all, once"; name="${2:-}"; [ -n "$name" ] || usage; shift 2 ;;
+    --all)    [ -z "$name" ] || die "give either --repo or --all, once"; name=all; shift ;;
+    --except) except="${2:-}"; shift 2 || usage ;;
+    --every)  every="${2:-}"; shift 2 || usage ;;
+    --mode)   mode="${2:-}"; shift 2 || usage ;;
+    --max)    max="${2:-}"; shift 2 || usage ;;
+    --parallel) par="${2:-}"; shift 2 || usage ;;
+    *) usage ;;
+  esac
+done
+case "$name" in *[!A-Za-z0-9_-]*) die "a name may only contain letters, digits, - and _" ;; esac
+[ -z "$except" ] || [ "$name" = all ] || die "--except goes with --all"
+case "$except" in *[!A-Za-z0-9_,-]*) die "--except is a comma separated list of repo names" ;; esac
+
+case "$cmd" in
+  on)
+    [ -n "$name" ] || usage
+    [ "$name" = all ] || [ -f "$DIR/repos/$name.env" ] || die "no such repo: repos/$name.env"
+    case "$every" in ''|*[!0-9]*) every=0 ;; *) every=$((10#$every)) ;; esac
+    [ "$every" -ge 1 ] && { [ "$every" -le 59 ] || { [ $((every % 60)) -eq 0 ] && [ "$every" -le 1380 ]; }; } \
+      || die "--every is 1-59 minutes, or a multiple of 60 up to 1380 (whole hours)"
+    case "$mode" in draft|comment|approve|request-changes|auto) ;; *) die "--mode must be draft, comment, approve, request-changes or auto" ;; esac
+    case "$max" in ''|*[!0-9]*|0) die "--max must be a positive number" ;; esac
+    case "$par" in ''|*[!0-9]*|0) die "--parallel must be a positive number" ;; esac
+    PATHV="$(path_value)"; mkdir -p "$DIR/data"
+    if [ "$mac" = 1 ]; then
+      cron_drop "$TAG(:[A-Za-z0-9_-]*)?\$"   # cron cannot read the keychain, and two timers would both run
+      agent_off ""                           # the older install
+      if [ "$name" = all ]; then args="<string>$DIR/schedule</string><string>run</string>"; extra="<key>SCHEDULE_EXCEPT</key><string>$except</string>"
+      else args="<string>$DIR/rvw-inbox</string>"; extra="<key>REPO_CFG</key><string>$name</string>"; fi
+      f="$(agent_file "$name")"; mkdir -p "$AGENTS"
+      # ponytail: no XML escaping; a path with & or < would break the plist, quote it if you ever have one
+      cat >"$f.new" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$PREFIX.$name</string>
+  <key>ProgramArguments</key><array>$args</array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$PATHV</string>
+    <key>POST_EVENT</key><string>$mode</string>
+    <key>MAX_PR</key><string>$max</string>
+    <key>MAX_PARALLEL</key><string>$par</string>
+    $extra
+  </dict>
+  <key>StartInterval</key><integer>$((every * 60))</integer>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+EOF
+      launchctl unload "$f" 2>/dev/null || true
+      mv "$f.new" "$f"
+      launchctl load -w "$f"
+    else
+      if [ "$every" -lt 60 ]; then when="*/$every * * * *"; else when="0 */$((every / 60)) * * *"; fi
+      if [ "$name" = all ]; then run="SCHEDULE_EXCEPT=$except '$DIR/schedule' run"; else run="REPO_CFG=$name '$DIR/rvw-inbox'"; fi
+      { crontab -l 2>/dev/null | grep -v -E "$TAG(:$name)?\$" || true
+        echo "$when PATH='$PATHV' POST_EVENT=$mode MAX_PR=$max MAX_PARALLEL=$par $run >>'$LOG' 2>&1 $TAG:$name"
+      } | crontab -
+    fi
+    echo "scheduled $name: every $every min, $mode, up to $max PRs per repo per run, $par at the same time${except:+, without $except}. Log: $LOG" ;;
+  off)
+    if [ "$mac" = 1 ]; then
+      if [ -z "$name" ]; then for t in $(timers | cut -d'|' -f1); do agent_off "${t#-}"; done; cron_drop "$TAG"
+      else agent_off "$name"; fi
+    else
+      if [ -z "$name" ]; then cron_drop "$TAG"; else cron_drop "$TAG:$name\$"; fi
+    fi
+    echo "schedule removed${name:+ ($name)}" ;;
+  pause|resume)
+    [ -n "$name" ] || usage
+    timers | awk -F'|' -v n="$name" '$1==n{f=1} END{exit !f}' || die "no timer named $name"
+    if [ "$mac" = 1 ]; then
+      f="$(agent_file "$name")"
+      if [ "$cmd" = pause ]; then launchctl unload -w "$f"; else launchctl load -w "$f"; fi
+    else
+      crontab -l | awk -v t="$TAG:$name" -v p="$PAUSED" -v c="$cmd" '
+        { e = length($0) >= length(t) && substr($0, length($0) - length(t) + 1) == t }
+        e && c == "pause" && index($0, p) != 1 { print p $0; next }
+        e && c == "resume" && index($0, p) == 1 { print substr($0, length(p) + 1); next }
+        { print }' | crontab -
+    fi
+    echo "$cmd: $name" ;;
+  list) timers | tr '|' '\t' | awk -F'\t' -v OFS='\t' '{print $1, $6, $2, $3, $4, ($7 == "" ? "-" : $7), ($5 == "" ? "-" : $5)}' ;;   # name state minutes mode max parallel except
+  status)
+    t="$(timers)"
+    [ -n "$t" ] || { echo "not scheduled"; exit 0; }
+    printf '%-14s %-8s %-6s %-16s %-4s %-4s %s\n' NAME STATE EVERY MODE MAX PAR EXCEPT
+    while IFS='|' read -r n m e x ex st pl; do
+      printf '%-14s %-8s %-6s %-16s %-4s %-4s %s\n' "$n" "$st" "${m}m" "$e" "$x" "${pl:--}" "${ex:--}"
+      [ "$n" != - ] || echo "  (older install: runs every repo; replace it with: schedule on --all ...)"
+    done <<<"$t"
+    # a repo left out of "all" that nothing runs: no timer of its own, or that timer is paused
+    ex="$(awk -F'|' '$1=="all"{print $5}' <<<"$t")"
+    for n in $(tr ',' ' ' <<<"$ex"); do
+      awk -F'|' -v n="$n" '$1==n{f=1} END{exit !f}' <<<"$t" || echo "warning: $n is left out of 'all' but has no timer of its own"
+      awk -F'|' -v n="$n" '$1==n && $6=="paused"{f=1} END{exit !f}' <<<"$t" && echo "warning: $n is left out of 'all' and its own timer is paused"
+    done ;;
+  *) usage ;;
+esac

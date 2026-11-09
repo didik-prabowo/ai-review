@@ -52,7 +52,7 @@ The main scripts (`list-prs`, `review`, `post`, `fetch-context`) need `REPO_CFG`
 ## One command: `rvw`
 
 `rvw` opens the TUI; with a command it runs the matching tool: `rvw review <pr>`, `rvw post -e draft <pr>`,
-`rvw submit <pr> approve`, `rvw drafts`, `rvw posted`, `rvw prs`, `rvw inbox` and `rvw usage` (`rvw help` lists them).
+`rvw submit <pr> approve`, `rvw drafts`, `rvw posted`, `rvw prs`, `rvw inbox`, `rvw schedule` and `rvw usage` (`rvw help` lists them).
 The examples in this README use that form. With a single file in `repos/` the repo is picked for you; otherwise set
 `REPO_CFG`. To call it from any folder, link it once: `ln -s "$PWD/rvw" ~/.local/bin/rvw` (without the link, run
 `./rvw <command>` from this folder). The scripts behind the commands (`review`, `post`, `usage`, ...) can also be run directly.
@@ -245,6 +245,41 @@ other people's changes. `fetch-context` then uses the full PR diff against the b
 `MAX_DELTA_KB` and the full PR diff is smaller. Example: a PR whose diff since the last review was 6.7 MB, while the whole
 PR was 578 KB.
 
+## Scheduled runs
+
+`rvw schedule` runs `rvw-inbox` on a timer, so reviews start without you. One timer per name, and the settings are arguments, not
+a repo file:
+
+```
+rvw schedule on  --repo A --every 10                              # repos/A.env, every 10 minutes
+rvw schedule on  --repo B --every 30 --mode comment
+rvw schedule on  --all --except A,B --every 60 --max 3 --parallel 2   # every other repo in repos/, each in its own process
+rvw schedule pause  --repo A                                      # keeps its settings, does not run (resume starts it again)
+rvw schedule off [--repo NAME | --all]                            # no argument: every timer of this tool
+rvw schedule status                                               # one row per timer (`list` is the tab separated form)
+```
+
+| Option | Default | |
+|---|---|---|
+| `--repo NAME` / `--all` | required | A repo in `repos/`, or every repo except `--except A,B` |
+| `--every` | `SCHEDULE_MIN` (15) | 1-59 minutes, or whole hours (60, 120, ... 1380) |
+| `--mode` | `SCHEDULE_EVENT` (`draft`) | `draft`, `comment`, `approve`, `request-changes` or `auto` |
+| `--max` | `SCHEDULE_MAX_PR` (2) | PRs per repo per run |
+| `--parallel` | `MAX_PARALLEL` (3) | Reviews at the same time in one run |
+
+- **Where it lives.** macOS gets one LaunchAgent per timer (`~/Library/LaunchAgents/local.ai-review.inbox.<name>.plist`): it runs in
+  your login session, so `gh` can read its token from the keychain. Cron cannot, and `gh` answers `HTTP 401`. Linux gets one crontab
+  line per timer, ending with `# ai-review inbox:<name>`. The timer carries its own `PATH` (the folders of `gh`, `jq`, `git` and
+  `CLAUDE_BIN`), because both start with an almost empty one. All timers write to one log, `data/schedule.log`.
+- **Overlap.** A run still going when the next tick comes makes that tick skip (the lock in `rvw-inbox`); a PR that is being
+  reviewed elsewhere is skipped without counting a failure. A Mac that sleeps misses ticks and the next one catches up.
+- **`--except` is a fixed list.** A repo you leave out of `all` and whose own timer you remove or pause is reviewed by nothing;
+  `status` warns about it. The timer of an older version (no name) shows as `(older)` and any `on` replaces it.
+- **In the TUI** the tab **Schedule** (`4` or `s`) lists the timers, `n` creates one and `enter` pauses, edits or deletes it. It calls
+  the same commands, so both always agree.
+- **Unattended.** The default is `draft`: nothing reaches other people until you submit it. `comment`, `approve`,
+  `request-changes` and `auto` are posted with nobody reading them first, and `auto` and `approve` approve in your name.
+
 ## Safety
 
 - **The AI is read-only on GitHub.** `review` starts it with a `PreToolUse` hook (`guard-gh`) that rejects any `gh` command
@@ -257,7 +292,7 @@ PR was 578 KB.
   command there, redirection into it, and any `Write` or `Edit` under it.
 - **Isolation.** The review runs in a temporary git worktree, never in your working checkout. Local ignored files are
   copied only if listed in `LOCAL_INCLUDE` (never include `.env` files).
-- **Drafts first.** `post -e draft` and `rvw-inbox` (default) stop at a pending review that only you can see.
+- **Drafts first.** `post -e draft` and `rvw-inbox` (default) stop at a pending review that only you can see. A timer from `rvw schedule` posts as `draft` too, unless you give it another `--mode`.
 
 ## Interactive TUI (optional)
 
@@ -279,11 +314,13 @@ the queue in the background (a few seconds). Keys, in command mode:
 | `d` | Post the result as a draft, as a background job. Refuses with a short message when the PR has no review result, the result is outdated against the PR head, or it was already posted |
 | `i` | Run `rvw-inbox` for this repo as a background job, through a small form with three dropdowns: how results are posted (draft, comment, approve, request-changes or auto; starts at the configured `POST_EVENT`), the maximum number of PRs (starts at `MAX_PR`) and how many reviews run at the same time (starts at `MAX_PARALLEL`; `1` = one after the other), then Start or Cancel. `enter` opens a dropdown or presses a button, `←`/`→` change the value without opening it, `esc` closes a dropdown, `q` cancels. It is drawn on its own screen, so nothing is left in the terminal history |
 | `v` | Toggle the job log in the preview for every PR (the panel title then reads `JOB LOG`; `v` again returns to the reports). It is per session: it is cleared when the TUI starts. The log view follows the newest line, so there is nothing below to scroll to until you press `K` |
-| `1` `2` `3` | Jump to the tab **Queue**, **Drafts** or **History** (see below) |
+| `1` `2` `3` `4` | Jump to the tab **Queue**, **Drafts**, **History** or **Schedule** (see below) |
 | `tab` / `shift-tab` | Next / previous tab |
 | `←` / `→` | Previous / next tab (while the search box is open they move the text cursor instead) |
 | `esc` | Back to the Queue tab (when the search box is open, the first `esc` only closes it) |
 | `p` | Jump to Drafts: PRs where you drafted a review that still waits for Submit (pressed again, back to the Queue) |
+| `s` | Jump to Schedule, the list of timers (pressed again, back to the Queue) |
+| `n` | New timer: opens the form on the Schedule tab (see below) |
 | `x` | Cancel the job on the PR under the cursor (else the inbox run, or the only job that runs) |
 | `enter` | Action screen for the PR (see below) |
 | `o` | Open the PR in the browser |
@@ -296,10 +333,18 @@ the queue in the background (a few seconds). Keys, in command mode:
 | `q` | Quit |
 
 **Tabs.** The top border of the list box is a tab bar with a count per tab. The active tab is a coloured pill (cyan Queue,
-yellow Drafts, grey History), the others are dim; a Drafts count above zero is highlighted. The Drafts count shows `·` until
+yellow Drafts, grey History, green Schedule), the others are dim; a Drafts count above zero is highlighted. The Drafts count shows `·` until
 that tab has been opened once, because it needs a GitHub query. Digits are ordinary characters while the search box is open, so
 you can type a PR number there. An empty tab says so in the preview (for example "No pending drafts."), and every mode of `rvw`
 tolerates missing arguments. The selected row is an amber highlight band; the list has no pointer character.
+
+**Schedule tab.** The timers of `rvw schedule`, for every repo (one row each: name, active or paused, every, mode, max PRs,
+parallel reviews, and the repos an `all` timer leaves out). The preview shows what the timer runs, the warnings of `rvw schedule status` and the
+end of `data/schedule.log`. `n` opens a form (run for a repo or `all`, every, post mode, max PRs, parallel; `Except` of an `all` timer is
+filled with the repos that have a timer of their own); `enter` on a row opens a menu: **Pause** or **Resume**, **Edit settings**
+(a paused timer stays paused) and **Delete** (asks first). The tab only manages timers: it runs nothing itself, and `r`/`d` say so.
+`auto` and `approve` are shown in red in the list and warned about in the form. It calls the same `rvw schedule` commands you can
+type, so the two always agree.
 
 **Posting history (`h`, tab 3).** Every post this tool made for the repo, grouped per PR (the PR with the newest post first).
 Each PR has a parent row (`#2041  @author  4 reviews`) and one child row per post, newest first, with the date only on the child:
@@ -341,9 +386,9 @@ cached list). If the author pushes a new commit, the PR comes back as `UPDATED`.
 **Inbox run table.** While an inbox is running, the preview of every PR starts with a table of that run:
 
 ```
-Inbox run  1/4 done · 1 running · 2 waiting
+Inbox run  1/4 done · 1 running · 2 waiting · started 14:02
   ✓ #2001   NEW      draft · 2 findings · 4m12s
-  ⟳ #2002   UPDATED  reviewing…
+  ⟳ #2002   UPDATED  reviewing… · started 14:07
   · #2003            waiting
   · #2004            waiting
 ```
@@ -355,13 +400,14 @@ review or post) keep the plain `tail -f` stream.
 
 `rvw-inbox` announces the PRs it will take (`plan (4): #2001 #2002 ...`) and writes `#N took Ns` after each one; the table is read from that
 log. A PR is `✓` (posted, with the mode and the number of findings), `⟳` reviewing (`↻` on a retry), `·` waiting, `✗` skipped after failing,
-`⊘` being reviewed elsewhere, or `–` not run (the run stopped after two failures in a row). Logs of runs made before this existed have no plan, so
+The title line shows when the run started and each `⟳` row when that review began (`review` writes `<sha8>.started` next to the result). `⊘` being reviewed elsewhere, or `–` not run (the run stopped after two failures in a row). Logs of runs made before this existed have no plan, so
 their table only lists the PRs that were started.
 
 **Running marker.** The PR whose review or post is running has a yellow `⟳` in front of its row in the queue (the other rows
 stay aligned). For the inbox it is the PR being reviewed right now, read from the inbox log, and it moves on to the next PR as
 the inbox does; with the cursor on that PR the preview shows the live log, on other PRs it shows their reports; it appears within a second of starting the job and disappears when the job ends. The title shows the elapsed
-time. The marker is drawn from the cached queue, so it needs no network call.
+time, and its `⟳` is a spinner that turns about five times a second (fzf cannot animate the list or the preview without reloading them, so the rows
+keep a still `⟳`). The marker is drawn from the cached queue, so it needs no network call.
 
 **Ready marker.** A green `●` in front of a row means the PR has a review result for its current head that was not posted yet (a
 draft counts as posted). Press `d` or enter on it. A result of an older commit gets no mark. It follows the job ending, and goes
@@ -430,6 +476,9 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 | `RETRY_WAIT` | `60` | Seconds to wait between attempts |
 | `MAX_FAILS` | `2` | A PR that fails this many times at the same commit is skipped until a new commit |
 | `MAX_PR` | `5` | Max PRs per run per repo |
+| `SCHEDULE_MIN` | `15` | `rvw schedule on --every` default: minutes between timed runs (1-59, or whole hours: 60, 120, ... 1380) |
+| `SCHEDULE_MAX_PR` | `2` | `rvw schedule on --max` default: max PRs per repo per timed run |
+| `SCHEDULE_EVENT` | `draft` | `rvw schedule on --mode` default: how a timed run posts (`draft`, `comment`, `approve`, `request-changes`, `auto`). Anything but `draft` reaches other people with nobody watching; `auto` approves in your name. The timer keeps the value it was installed with: run `rvw schedule on` again after changing it |
 | `MAX_PARALLEL` | `3` | Reviews of different PRs run at the same time in `rvw inbox`; `1` = one after the other. Each PR has its own worktree and lock. Mind the AI rate limits and memory |
 | `MIN_CONF` | `90` | Only findings with confidence >= this are posted |
 | `TEMPLATE` | `templates/pr-review-01.md` | Report format, relative to the tool folder |
@@ -467,7 +516,8 @@ files), then run `REPO_CFG=<name> rvw review <pr>` once before including it in `
 | `syntax error near unexpected token` at the end of a review | A script was edited while it was running (bash reads a script as it executes). Do not edit the scripts during a run. The AI result written before the error is still valid; check it with `jq -e . data/out/<repo>/<pr>/<sha8>.json` |
 | `skipped: failed 2 times at this commit` | `rm data/state/<repo>/<pr>.fails` to force, or wait for a new commit |
 | `another review of this PR is running, skipping` (exit 75) | The same PR is being reviewed by the TUI, `rvw-inbox` or a manual run (they share one worktree). `rvw-inbox` skips such a PR without counting a failure. A lock left by a crash is taken over after `TIMEOUT` + 15 min, or `rmdir data/locks/<repo>-<pr>` |
-| `another run is already in progress, skipping` | If you are sure none is: `rmdir data/.lock` |
+| `another run is already in progress, skipping` | If you are sure none is: `rmdir data/.lock` (or `data/.lock-<repo>` for a timer of one repo) |
+| A timer does not run, or `data/schedule.log` shows `HTTP 401` or `command not found` | `rvw schedule status` shows what is installed. `401`: the job cannot read your `gh` token (cron on macOS cannot read the keychain; use the LaunchAgent that `rvw schedule on` installs). `command not found`: the tool is not in the timer's `PATH`, run `rvw schedule on` again from a shell where `gh`, `jq`, `git` and `claude` work |
 | Scrolling in iTerm moves the terminal scrollbar instead of the preview | iTerm handles the wheel itself and does not pass it to fzf. In the profile (Settings, Profiles, Terminal) turn off "Save lines to scrollback in alternate screen mode" and keep mouse reporting on; open a new tab afterwards. `J`/`K` always scroll the preview |
 | Terminal looks broken after killing the TUI | `reset`. The TUI and its forms restore the screen on quit and on `ctrl-c`/`kill`, but a `kill -9` cannot |
 | A PR was posted as a draft although the mode was `auto` (or has a draft that is not in `posted.jsonl`) | Older versions created the review first and aborted when a reply to an earlier thread failed, leaving it pending. Now replies go only to threads saved for that commit, a failed reply is a warning, and a failed submit deletes the pending review. An old orphan shows in the Drafts tab: submit or discard it |
@@ -492,6 +542,7 @@ post               send the result to GitHub (see Post modes)
 diff-lines         helper: which lines of a PR diff can take inline comments
 clean-report       helper: drops empty report sections (header included) before posting
 rvw                one command for everything: no argument opens the fzf TUI (background jobs, action screen, inbox form, drafts menu), `rvw usage|post|review|...` runs the tools
+schedule          `rvw schedule`: timers for rvw-inbox (LaunchAgent on macOS, crontab on Linux)
 submit-draft       submit or discard my pending draft of a PR with a chosen event (used by the TUI, also on its own)
 posted             list what was posted (reads data/out/<repo>/posted.jsonl)
 usage              token use per review and in total (reads the stream logs and the <sha8>.usage.json summaries)
@@ -503,13 +554,14 @@ data/              created automatically:
   jobs/<repo>/                 the running or last TUI job (pid, log, exit)
   locks/<repo>-<pr>/           held while a PR is being reviewed
   queue-<repo>.tsv             cached queue for the TUI
+  schedule.tsv, schedule.log   the timers as the TUI lists them, and the log of all timers
   wt/                          temporary worktrees
   .lock
 ```
 
 ## Known issues
 
-- **No scheduler.** Runs start from the TUI (`i`) or by hand; a timer was removed because it was never tested.
+- **The scheduler was tested with stubs only.** `launchctl` and `crontab` were faked in the tests, not run for real: try `MAX_PR=1 rvw inbox` once by hand, then `rvw schedule on`, before you rely on it.
 - **Multi-agent reviews take longer and cost more.** They share the single `TIMEOUT` (60 minutes by default). To see whether a
   run really used sub-agents: `jq -r 'select(.type=="assistant")|.message.content[]?|select(.type=="tool_use")|.name' data/out/<repo>/<pr>/<sha8>.log | sort | uniq -c`
   and look for `Agent` or `Task`.
