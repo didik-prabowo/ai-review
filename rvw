@@ -147,21 +147,28 @@ log_rule() {   # the heading between the run table and the log: a bold LOG label
 inbox_hlines() {   # how many lines of the inbox view stay fixed on top (~N in the preview window): the table, a blank line and the log heading
   echo $(($(inbox_summary | wc -l) + 2))
 }
-review_header() {   # fixed top of a review job's log view, as a list: the PR (opened, updated, latest commit), the commit under review, then the LOG rule.
-                    # No running clock: this is printed once, the ticking one is in the border label
+prmeta() {   # the job's PR from GitHub as "Label<TAB>value" lines, kept 60 s in $JOBS/prmeta-<pr>: the header and its height (review_hlines) see the same data
+  local pr f; pr="$(cat "$JOBS/pr" 2>/dev/null)"; f="$JOBS/prmeta-$pr"
+  if [ ! -s "$f" ] || [ "$f" -ot "$JOBS/start" ] || [ -n "$(find "$f" -mmin +1 2>/dev/null)" ]; then
+    gh pr view "$pr" -R "$REPO" --json createdAt,updatedAt,commits 2>/dev/null | jq -r 'def t: fromdate | localtime | strftime("%Y-%m-%d %H:%M");
+      "Opened\t\(.createdAt | t)", "Updated\t\(.updatedAt | t)",
+      (.commits[-1] | "Latest\t\(.oid[:8]) · \(.messageHeadline[:60]) · \(.committedDate | t)")' >"$f.new" 2>/dev/null && [ -s "$f.new" ] && mv "$f.new" "$f" || rm -f "$f.new"
+  fi
+  cat "$f" 2>/dev/null || true
+}
+review_header() {   # fixed top of a review job's log view, as a list: the PR (opened, updated, latest commit when it is not the one under review), the commit
+                    # under review, then the LOG rule. No running clock: this is printed once, the ticking one is in the border label
   local pr sha meta; pr="$(cat "$JOBS/pr" 2>/dev/null)"
-  sha="$(ls -t "$OUT/$pr"/*.log 2>/dev/null | grep -v '\.codegraph\.log$' | head -1)" || true; sha="$(basename "${sha:-?}" .log)"
-  meta="$(gh pr view "$pr" -R "$REPO" --json createdAt,updatedAt,commits 2>/dev/null | jq -r 'def t: fromdate | localtime | strftime("%Y-%m-%d %H:%M");
-    "Opened\t\(.createdAt | t)", "Updated\t\(.updatedAt | t)",
-    (.commits[-1] | "Latest\t\(.oid[:8]) · \(.messageHeadline[:60]) · \(.committedDate | t)")' 2>/dev/null)" || meta=""
-  [ -n "$meta" ] || meta="Opened"$'\t?\nUpdated\t?\nLatest\t?'
+  sha="$(ls -t "$OUT/$pr"/*.log 2>/dev/null | grep -v '\.codegraph\.log$' | head -1)" || true; sha="$(basename "${sha:-?}" .log)"; sha="${sha:0:8}"
+  meta="$(prmeta)"; [ -n "$meta" ] || meta="Opened"$'\t?\nUpdated\t?\nLatest\t?'
+  meta="$(printf '%s\n' "$meta" | grep -v "^Latest.$sha " || true)"   # the commit under review is printed on the Reviewing line already
   printf '\033[33m%s\033[0m   \033[2m(x cancels · v toggles the log view)\033[0m\n' "$(jobline | sed -E 's/ [0-9]+:[0-9]+$//')"
-  { printf '%s\n' "$meta"; printf 'Reviewing\t%s · started %s · limit %s min\n' "${sha:0:8}" "$(date -r "$(cat "$JOBS/start")" +%H:%M)" $((TIMEOUT / 60)); } |
+  { printf '%s\n' "$meta"; printf 'Reviewing\t%s · started %s · limit %s min\n' "$sha" "$(date -r "$(cat "$JOBS/start")" +%H:%M)" $((TIMEOUT / 60)); } |
     awk -F'\t' '{ printf "  \033[2m%-10s\033[0m %s\n", $1, $2 }'
   log_rule
 }
 review_hlines() {   # lines of review_header (~N in the preview window); 0 when the job is no review of a PR
-  if [ "$(cat "$JOBS/kind" 2>/dev/null)" = review ] && [ "$(cat "$JOBS/pr" 2>/dev/null)" != - ]; then echo 6; else echo 0; fi
+  if [ "$(cat "$JOBS/kind" 2>/dev/null)" = review ] && [ "$(cat "$JOBS/pr" 2>/dev/null)" != - ]; then review_header | wc -l | tr -d ' '; else echo 0; fi
 }
 inbox_dashboard() {   # the run table, then the recent log. The preview window is told (~N in --focus) to keep the lines up to the log heading fixed,
                       # follow the newest log line and let J/K scroll the log under that header
