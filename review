@@ -14,7 +14,7 @@ if [ -d "$LOCKD" ] && [ -n "$(find "$LOCKD" -maxdepth 0 -mmin +$((TIMEOUT / 60 +
 mkdir "$LOCKD" 2>/dev/null || { echo "#$pr: another review of this PR is running, skipping" >&2; exit 75; }
 trap 'rmdir "$LOCKD" 2>/dev/null' EXIT
 echo "#$pr commit ${sha:0:8}: $([ "$base" = - ] && echo NEW || echo "UPDATED since ${base:0:8}")"
-pfx="$(pfx "$pr" "$sha")"; res="$pfx.json"; rm -f "$res"
+pfx="$(pfx "$pr" "$sha")"; res="$pfx.json"; rm -f "$res"; date +%s >"$pfx.started"   # when this review began: the TUI shows it for a PR inside an inbox run
 
 if [ -n "$REVIEW_SKILL" ]; then hint="using the skill $REVIEW_SKILL (if it is a folder path, read the SKILL.md inside it and follow it)"
 else hint="using this repo's own review skill if it has one; otherwise do a general code review and check the rules in the repo's AGENTS.md / CLAUDE.md"; fi
