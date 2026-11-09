@@ -65,3 +65,9 @@ auto_event() {
     [ -n "$why" ] || event=approve ;;
   esac
 }
+
+# jq program that turns the AI's stream-json log into readable lines (review shows it live; rvw shows it for a PR inside an inbox run)
+STREAM_JQ='select(.type=="assistant") | (if .parent_tool_use_id then "   ↳ " else "" end) as $i | .message.content[]
+      | if .type=="text" then $i + "💬 " + .text
+        elif .type=="tool_use" then $i + "🔧 " + .name + ": " + (((.input.subagent_type // "") + " " + ((.input.description // .input.command // .input.file_path // .input.pattern // (.input|tostring)) | tostring)) | ltrimstr(" ") | .[0:160])
+        else empty end'
