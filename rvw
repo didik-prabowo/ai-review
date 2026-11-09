@@ -1,7 +1,7 @@
 #!/bin/bash
 # rvw — one-screen TUI (fzf): PR queue on the left, report or live job output on the right. Opens at once from the last
 # cached queue and refreshes it in the background. Reviews and posts run as background jobs, so the TUI never closes.
-# State besides the queue cache: data/jobs/<repo>/ (the running or last job). Every action goes through
+# State besides the queue cache: data/jobs/<repo>/j/<pr>/ (one dir per job, the inbox run is j/inbox). Every action goes through
 # list-prs / review / post / posted.
 #   REPO_CFG=myrepo rvw
 #   r review (background) · d draft (only for a current, unposted result) · i inbox (asks first) · x cancel job
@@ -50,16 +50,40 @@ touch "$CACHE" "$DRAFTS" "$OUT/posted.jsonl"   # a repo with no queue, drafts or
 self="$DIR/rvw"
 latest() { ls -t "$OUT/$1"/????????.json 2>/dev/null | head -1; }
 
-# ---- background job, one at a time. Files in $JOBS: pid pr kind start log exit flash modal viewlog
-job_running() { [ -f "$JOBS/pid" ] && kill -0 "$(cat "$JOBS/pid")" 2>/dev/null; }
+# ---- background jobs: one dir per job in $JOBS/j/<pr> (the inbox run is j/inbox) with pid pr kind start log exit failure-shown; up to MAX_PARALLEL
+# run at once, a job on a PR blocks only that PR. Shared UI state stays in $JOBS: flash modal viewlog view-* drafts-count prmeta-*
+INB="$JOBS/j/inbox"; mkdir -p "$JOBS/j"
+jrun() { [ -f "$1/pid" ] && kill -0 "$(cat "$1/pid")" 2>/dev/null; }   # <job dir>: is the job alive
+jdirs() { ls -d "$JOBS"/j/*/ 2>/dev/null | sed 's:/$::'; }             # every job dir
+nrun() { local d n=0; for d in $(jdirs); do if jrun "$d"; then n=$((n + 1)); fi; done; echo "$n"; }
+inbox_prs() {   # the PRs the inbox run has in flight now, from its log: started and no "took" line yet
+  jrun "$INB" || return 0
+  grep -aE '^#[0-9]+ (NEW|UPDATED) @|^#[0-9]+ took ' "$INB/log" 2>/dev/null |
+    awk '{ p = substr($1, 2) } / took / { delete s[p]; next } { s[p] = 1; o[n++] = p } END { for (i = 0; i < n; i++) if (o[i] in s) { print o[i]; delete s[o[i]] } }'
+}
+runprs() { local d; for d in $(jdirs); do if [ "$d" != "$INB" ] && jrun "$d"; then cat "$d/pr"; fi; done; inbox_prs; }   # PRs with a job running now
+jtarget() {   # <pr>: the job dir working on that PR: the inbox run while it has the PR in flight, else the PR's own job (running or the last one); empty = none
+  case "${1:-}" in ""|-) return 0 ;; esac
+  if inbox_prs | grep -qx "$1"; then echo "$INB"; elif [ -d "$JOBS/j/$1" ]; then echo "$JOBS/j/$1"; fi
+}
+pr_busy() { local o; o="$(jtarget "$1")"; [ -n "$o" ] && jrun "$o"; }   # <pr>: a running job has this PR
+featured() {   # the job shown when no PR decides it: the inbox while it runs, else the newest running job, else the last one
+  local d best="" bs=0 s
+  if jrun "$INB"; then echo "$INB"; return 0; fi
+  for d in $(jdirs); do
+    if jrun "$d"; then s="$(cat "$d/start" 2>/dev/null || echo 0)"; if [ "$s" -ge "$bs" ]; then best=$d; bs=$s; fi; fi
+  done
+  [ -n "$best" ] || best="$(ls -td "$JOBS"/j/*/ 2>/dev/null | head -1 | sed 's:/$::')"
+  echo "$best"
+}
 flash() { echo "$*" >"$JOBS/flash"; }
-job_start() {   # <label> <pr> <command...>
-  local label=$1 pr=$2; shift 2
-  if job_running; then flash "busy: $(cat "$JOBS/kind")$(tagof "$(cat "$JOBS/pr")") is still running"; return 1; fi
-  rm -f "$JOBS/exit" "$JOBS/flash"; echo "$pr" >"$JOBS/pr"; echo "$label" >"$JOBS/kind"; date +%s >"$JOBS/start"; : >"$JOBS/log"
+job_start() {   # <label> <pr> <command...>; pr "-" = the inbox run
+  local label=$1 pr=$2 key d; shift 2; key=$pr; [ "$pr" != - ] || key=inbox; d="$JOBS/j/$key"; mkdir -p "$d"
+  if jrun "$d"; then flash "busy: $(cat "$d/kind")$(jtags "$d") is still running"; return 1; fi
+  rm -f "$d/exit" "$JOBS/flash"; echo "$pr" >"$d/pr"; echo "$label" >"$d/kind"; date +%s >"$d/start"; : >"$d/log"
   # own session (setsid) so the job survives the TUI and can be killed as a group; output only goes to the log
-  perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' bash -c '"$@" >"$0/log" 2>&1 </dev/null; echo $? >"$0/exit"; rm -f "$0/pid"' "$JOBS" "$@" </dev/null >/dev/null 2>&1 &
-  echo $! >"$JOBS/pid"
+  perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' bash -c '"$@" >"$0/log" 2>&1 </dev/null; echo $? >"$0/exit"; rm -f "$0/pid"' "$d" "$@" </dev/null >/dev/null 2>&1 &
+  echo $! >"$d/pid"
 }
 poststatus() {   # <pr> <result-sha8> <head-sha8> -> 2 lines: where the result stands and what was already posted
   local pr=$1 res=$2 head=$3 same="" other=""
@@ -78,34 +102,42 @@ posted_same() {   # <pr> <result-sha8>: true if this result was already posted (
   [ -f "$OUT/posted.jsonl" ] && [ -n "$(jq -r --argjson pr "$1" --arg s "$2" 'select(.pr==$pr and .sha[:8]==$s)|1' "$OUT/posted.jsonl" | head -1)" ]
 }
 tagof() { if [ -z "$1" ] || [ "$1" = - ]; then echo; else echo " #$1"; fi; }   # " #123" for a PR, nothing for none
-jobpr() {   # the PR the job is working on: its own PR, or for the inbox the one it is reviewing now (from its log)
-  local p; p="$(cat "$JOBS/pr" 2>/dev/null)"
-  if [ "$p" = - ]; then grep 'review running' "$JOBS/log" 2>/dev/null | tail -1 | sed -E 's/^#([0-9]+) .*/\1/'; else echo "$p"; fi
+jtags() {   # <job dir>: " #12 #13", the PRs a job works on (the inbox run: those in flight now)
+  local d=$1; if [ "$d" = "$INB" ]; then inbox_prs | sed 's/^/ #/' | tr -d '\n'; else tagof "$(cat "$d/pr" 2>/dev/null)"; fi
 }
-jobline() {   # one-line status for the border label (no parentheses: it is sent as an fzf action)
-  local now k pr s; now=$(date +%s)
-  if [ -f "$JOBS/flash" ] && [ $((now - $(stat -f %m "$JOBS/flash"))) -lt 6 ]; then cat "$JOBS/flash"; return; fi
-  [ -f "$JOBS/kind" ] || return
-  k=$(cat "$JOBS/kind"); pr=$(tagof "$(jobpr)")
-  if job_running; then s=$((now - $(cat "$JOBS/start"))); printf '⟳ %s%s %02d:%02d' "$k" "$pr" $((s / 60)) $((s % 60))
-  elif [ -f "$JOBS/exit" ] && [ $((now - $(stat -f %m "$JOBS/exit"))) -lt 120 ]; then
-    case "$(cat "$JOBS/exit")" in 0) if [ "$k" = review ]; then printf '✓ review%s done · d draft · enter more' "$pr"; else printf '✓ %s%s done' "$k" "$pr"; fi ;; cancelled) printf '■ %s%s cancelled' "$k" "$pr" ;;
-      *) printf '✗ %s%s failed: exit %s' "$k" "$pr" "$(cat "$JOBS/exit")" ;; esac
+jlabel() {   # <job dir>: the border label of one job, running or finished (no parentheses: it is sent as an fzf action)
+  local d=$1 now k tg s; now=$(date +%s); k=$(cat "$d/kind" 2>/dev/null) || return 0; tg="$(jtags "$d")"
+  if jrun "$d"; then s=$((now - $(cat "$d/start"))); printf '⟳ %s%s %02d:%02d' "$k" "$tg" $((s / 60)) $((s % 60))
+  elif [ -f "$d/exit" ]; then
+    case "$(cat "$d/exit")" in 0) if [ "$k" = review ]; then printf '✓ review%s done · d draft · enter more' "$tg"; else printf '✓ %s%s done' "$k" "$tg"; fi ;; cancelled) printf '■ %s%s cancelled' "$k" "$tg" ;;
+      *) printf '✗ %s%s failed: exit %s' "$k" "$tg" "$(cat "$d/exit")" ;; esac
   fi
 }
-jobpanel() {   # live panel if the job belongs to PR $1; returns 0 when it replaces the whole preview (job running)
-  [ "$(jobpr)" = "$1" ] && [ -f "$JOBS/kind" ] || return 1
-  if job_running; then
-    printf '\033[33m%s\033[0m   \033[2m(x cancels)\033[0m\n\n' "$(jobline)"
-    inbox_dashboard || tail -n 80 "$JOBS/log"; return 0
-  fi
-  [ -f "$JOBS/exit" ] || return 1
-  printf '\033[2mlast job: %s — exit %s\033[0m\n' "$(cat "$JOBS/kind")" "$(cat "$JOBS/exit")"; tail -n 3 "$JOBS/log"; echo; return 1
+jobline() {   # one-line status for the border label: the running jobs (three at most), else the job that ended last (for 2 minutes)
+  local now d n=0 out="" f; now=$(date +%s)
+  if [ -f "$JOBS/flash" ] && [ $((now - $(stat -f %m "$JOBS/flash"))) -lt 6 ]; then cat "$JOBS/flash"; return 0; fi
+  for d in $(jdirs); do
+    if jrun "$d"; then n=$((n + 1)); if [ "$n" -le 3 ]; then out="${out:+$out · }$(jlabel "$d")"; fi; fi
+  done
+  if [ "$n" -gt 3 ]; then out="$out · +$((n - 3))"; fi
+  if [ -n "$out" ]; then printf '%s' "$out"; return 0; fi
+  f="$(ls -t "$JOBS"/j/*/exit 2>/dev/null | head -1)"
+  if [ -n "$f" ] && [ $((now - $(stat -f %m "$f"))) -lt 120 ]; then jlabel "$(dirname "$f")"; fi
+  return 0
 }
-inbox_summary() {   # table of the inbox run in $JOBS/log: the PRs it planned and where each one stands (returns 1 when the job is no inbox)
-  [ "$(cat "$JOBS/kind" 2>/dev/null)" = inbox ] && [ -s "$JOBS/log" ] || return 1
-  local alive=0; job_running && alive=1
-  grep -aE '^(plan \(|#[0-9]+ (NEW|UPDATED) @|#[0-9]+ retry \(|#[0-9]+ (draft|comment|approve|request-changes|plain): |#[0-9]+ skipped$|#[0-9]+ is being reviewed elsewhere|#[0-9]+ took [0-9]+s$|run stopped)' "$JOBS/log" |
+jobpanel() {   # live panel if a job works on PR $1; returns 0 when it replaces the whole preview (job running)
+  local d; d="$(jtarget "$1")"; [ -n "$d" ] && [ -f "$d/kind" ] || return 1
+  if jrun "$d"; then
+    printf '\033[33m%s\033[0m   \033[2m(x cancels)\033[0m\n\n' "$(jlabel "$d")"
+    if [ "$d" = "$INB" ]; then inbox_dashboard || tail -n 80 "$d/log"; else tail -n 80 "$d/log"; fi; return 0
+  fi
+  [ -f "$d/exit" ] || return 1
+  printf '\033[2mlast job: %s — exit %s\033[0m\n' "$(cat "$d/kind")" "$(cat "$d/exit")"; tail -n 3 "$d/log"; echo; return 1
+}
+inbox_summary() {   # table of the inbox run in $INB/log: the PRs it planned and where each one stands (returns 1 when there is no inbox log)
+  [ -s "$INB/log" ] || return 1
+  local alive=0; jrun "$INB" && alive=1
+  grep -aE '^(plan \(|#[0-9]+ (NEW|UPDATED) @|#[0-9]+ retry \(|#[0-9]+ (draft|comment|approve|request-changes|plain): |#[0-9]+ skipped$|#[0-9]+ is being reviewed elsewhere|#[0-9]+ took [0-9]+s$|run stopped)' "$INB/log" |
   awk -v alive="$alive" -v E=$'\033' '
     function mmss(s) { return sprintf("%dm%02ds", s / 60, s % 60) }
     /^plan \(/ { for (i = 2; i <= NF; i++) if ($i ~ /^#[0-9]+$/) { p = substr($i, 2); if (!(p in st)) { ord[n++] = p; st[p] = "waiting" } } next }
@@ -148,42 +180,43 @@ inbox_hlines() {   # how many lines of the inbox view stay fixed on top (~N in t
   echo $(($(inbox_summary | wc -l) + 2))
 }
 prmeta() {   # the job's PR from GitHub as "Label<TAB>value" lines, kept 60 s in $JOBS/prmeta-<pr>: the header and its height (review_hlines) see the same data
-  local pr f; pr="$(cat "$JOBS/pr" 2>/dev/null)"; f="$JOBS/prmeta-$pr"
-  if [ ! -s "$f" ] || [ "$f" -ot "$JOBS/start" ] || [ -n "$(find "$f" -mmin +1 2>/dev/null)" ]; then
+  local pr f; pr="$(cat "$JD/pr" 2>/dev/null)"; f="$JOBS/prmeta-$pr"
+  if [ ! -s "$f" ] || [ "$f" -ot "$JD/start" ] || [ -n "$(find "$f" -mmin +1 2>/dev/null)" ]; then
     gh pr view "$pr" -R "$REPO" --json createdAt,updatedAt,commits 2>/dev/null | jq -r 'def t: fromdate | localtime | strftime("%Y-%m-%d %H:%M");
       "Opened\t\(.createdAt | t)", "Updated\t\(.updatedAt | t)",
       (.commits[-1] | "Latest\t\(.oid[:8]) · \(.messageHeadline[:60]) · \(.committedDate | t)")' >"$f.new" 2>/dev/null && [ -s "$f.new" ] && mv "$f.new" "$f" || rm -f "$f.new"
   fi
   cat "$f" 2>/dev/null || true
 }
-review_header() {   # fixed top of a review job's log view, as a list: the PR (opened, updated, latest commit when it is not the one under review), the commit
+review_header() {   # (JD = the job dir) fixed top of a review job's log view, as a list: the PR (opened, updated, latest commit when it is not the one under review), the commit
                     # under review, then the LOG rule. No running clock: this is printed once, the ticking one is in the border label
-  local pr sha meta; pr="$(cat "$JOBS/pr" 2>/dev/null)"
+  local pr sha meta; pr="$(cat "$JD/pr" 2>/dev/null)"
   sha="$(ls -t "$OUT/$pr"/*.log 2>/dev/null | grep -v '\.codegraph\.log$' | head -1)" || true; sha="$(basename "${sha:-?}" .log)"; sha="${sha:0:8}"
   meta="$(prmeta)"; [ -n "$meta" ] || meta="Opened"$'\t?\nUpdated\t?\nLatest\t?'
   meta="$(printf '%s\n' "$meta" | grep -v "^Latest.$sha " || true)"   # the commit under review is printed on the Reviewing line already
-  printf '\033[33m%s\033[0m   \033[2m(x cancels · v toggles the log view)\033[0m\n' "$(jobline | sed -E 's/ [0-9]+:[0-9]+$//')"
-  { printf '%s\n' "$meta"; printf 'Reviewing\t%s · started %s · limit %s min\n' "$sha" "$(date -r "$(cat "$JOBS/start")" +%H:%M)" $((TIMEOUT / 60)); } |
+  printf '\033[33m%s\033[0m   \033[2m(x cancels · v toggles the log view)\033[0m\n' "$(jlabel "$JD" | sed -E 's/ [0-9]+:[0-9]+$//')"
+  { printf '%s\n' "$meta"; printf 'Reviewing\t%s · started %s · limit %s min\n' "$sha" "$(date -r "$(cat "$JD/start")" +%H:%M)" $((TIMEOUT / 60)); } |
     awk -F'\t' '{ printf "  \033[2m%-10s\033[0m %s\n", $1, $2 }'
   log_rule
 }
-review_hlines() {   # lines of review_header (~N in the preview window); 0 when the job is no review of a PR
-  if [ "$(cat "$JOBS/kind" 2>/dev/null)" = review ] && [ "$(cat "$JOBS/pr" 2>/dev/null)" != - ]; then review_header | wc -l | tr -d ' '; else echo 0; fi
+review_hlines() {   # (JD = the job dir) lines of review_header (~N in the preview window); 0 when the job is no review of a PR
+  if [ "$(cat "$JD/kind" 2>/dev/null)" = review ] && [ "$(cat "$JD/pr" 2>/dev/null)" != - ]; then review_header | wc -l | tr -d ' '; else echo 0; fi
 }
 inbox_dashboard() {   # the run table, then the recent log. The preview window is told (~N in --focus) to keep the lines up to the log heading fixed,
                       # follow the newest log line and let J/K scroll the log under that header
   local tbl cols=${FZF_PREVIEW_COLUMNS:-100}
   tbl="$(inbox_summary)" || return 1
   printf '%s\n\n' "$tbl"; log_rule
-  tail -n 300 "$JOBS/log" | fold -s -w $((cols - 2))   # long lines wrap instead of being cut
+  tail -n 300 "$INB/log" | fold -s -w $((cols - 2))   # long lines wrap instead of being cut
 }
-joblog() {   # log of the running or last job, whatever PR is selected (v toggles it)
+joblog() {   # log of the job of PR $1, else of the running or last job, whatever PR is selected (v toggles it)
   printf '\033[2mjob log — press v to go back to the reports\033[0m\n'
-  [ -f "$JOBS/kind" ] || { printf '\n  No job has run yet.\n'; return; }
-  if job_running; then printf '\033[33m%s\033[0m\n\n' "$(jobline)"
-  else printf '%s — exit %s\n\n' "$(cat "$JOBS/kind")" "$(cat "$JOBS/exit" 2>/dev/null || echo ?)"; fi
-  inbox_dashboard && return
-  tail -n 150 "$JOBS/log"
+  local d; d="$(jtarget "${1:-}")"; [ -n "$d" ] || d="$(featured)"
+  [ -n "$d" ] && [ -f "$d/kind" ] || { printf '\n  No job has run yet.\n'; return; }
+  if jrun "$d"; then printf '\033[33m%s\033[0m\n\n' "$(jlabel "$d")"
+  else printf '%s — exit %s\n\n' "$(cat "$d/kind")" "$(cat "$d/exit" 2>/dev/null || echo ?)"; fi
+  if [ "$d" = "$INB" ]; then inbox_dashboard && return; fi
+  tail -n 150 "$d/log"
 }
 history_rows() {   # posts of this repo grouped per PR (newest PR first) in the same 4-field format as the queue (4th = sha of the post):
                    # a PR has a parent row ("N reviews", with the tokens of all its reviews) and one child row per review, newest first,
@@ -258,37 +291,47 @@ render() {   # the cached queue; the PR whose review or post is running gets a y
     awk -F'\t' -v st="$STATE" '{ split($3, a, " "); f = st "/" $1; if ((getline s < f) > 0 && s == a[2]) { close(f); next } close(f); print }' "$CACHE" >"$CACHE.tmp" &&
       mv "$CACHE.tmp" "$CACHE"
   fi
-  local run=""; job_running && run="$(jobpr)"
-  awk -F'\t' -v OFS='\t' -v run="$run" '{ $2 = (run != "" && $1 == run ? "\033[33m⟳\033[0m " : "  ") $2; print }' "$CACHE"
+  local run ready   # ready: "<pr> <sha8>" of the results that match the PR head and were not posted yet (draft included)
+  run="|$(runprs | paste -sd"|" -)|"
+  ready="|$(comm -23 <(ls "$OUT"/*/????????.json 2>/dev/null | sed -E 's#.*/([0-9]+)/([0-9a-f]{8})\.json$#\1 \2#' | sort -u) \
+    <(jq -r '"\(.pr) \(.sha[:8])"' "$OUT/posted.jsonl" 2>/dev/null | sort -u) | paste -sd"|" -)|"
+  awk -F'\t' -v OFS='\t' -v run="$run" -v ready="$ready" '{ split($3, a, " ")
+    $2 = (index(run, "|" $1 "|") ? "\033[33m⟳\033[0m " : index(ready, "|" $1 " " substr(a[2], 1, 8) "|") ? "\033[32m●\033[0m " : "  ") $2; print }' "$CACHE"
 }
 ticker() {   # background: keeps the border label current and re-evaluates the preview and markers when a job starts, ends or moves on
-  local last="" cur was=0 now act wp="" np lt="" tb sg lsig=""
+  local last="" cur was="" now act lt="" tb sg lsig="" tok key st kd d rl fails fa d2
   while kill -0 "$$" 2>/dev/null; do
-    cur="$(jobline)"; if job_running; then now=1; else now=0; fi
-    np=""; [ "$now" = 1 ] && np="$(jobpr)"
+    cur="$(jobline)"
+    # what is running: "<key>|<start>|<kind>" per job and "p<pr>" per PR in flight, so a start, an end or the inbox moving on all change it
+    now="$( { for d in $(jdirs); do if jrun "$d"; then echo "${d##*/}|$(cat "$d/start")|$(tr ' ' _ <"$d/kind")"; fi; done; runprs | sed 's/^/p/'; } | paste -sd" " - )"
     act=""
     [ "$cur" != "$last" ] && act="change-border-label( ai-review · $REPO_CFG${cur:+ · $cur} )"
-    if [ "$now" != "$was" ] || [ "$np" != "$wp" ]; then
-      act="${act:+$act+}transform($self --focus {1} {4})"
-      # a finished post or inbox changes the queue (post marks the PR as handled): reload it, the cursor stays on its PR
-      case "$(cat "$JOBS/kind" 2>/dev/null)" in
-        post*|submit*|inbox) if [ "$now" = 0 ]; then act="$act+reload($self --reload)"; else act="$act+reload($self --render)"; fi ;;
-        *) act="$act+reload($self --render)" ;;
-      esac
+    fails=""
+    if [ "$now" != "$was" ]; then
+      rl=--render
+      for tok in $was; do   # a job that was running and is gone
+        case " $now " in *" $tok "*) continue ;; esac
+        case "$tok" in p*) continue ;; esac
+        key=${tok%%|*}; st=${tok#*|}; kd=${st#*|}; st=${st%%|*}; d="$JOBS/j/$key"
+        # a finished post or inbox changes the queue (post marks the PR as handled): reload it, the cursor stays on its PR
+        case "$kd" in post*|submit*|inbox) rl=--reload ;; esac
+        # a job seen running that has just failed (not done, not cancelled): show why, once per job
+        if [ -f "$d/exit" ]; then
+          case "$(cat "$d/exit")" in 0|cancelled) ;; *) [ "$(cat "$d/failure-shown" 2>/dev/null)" = "$st" ] || fails="$fails $key" ;; esac
+        fi
+      done
+      act="${act:+$act+}transform($self --focus {1} {4})+reload($self $rl)"
     fi
-    # a job seen running that has just failed (not done, not cancelled): show why, once per job. It goes out as its own request after
-    # the main action: it must not be chained after a reload
-    fail=0
-    if [ "$was" = 1 ] && [ "$now" = 0 ] && [ -f "$JOBS/exit" ]; then
-      case "$(cat "$JOBS/exit")" in 0|cancelled) ;; *) [ "$(cat "$JOBS/failure-shown" 2>/dev/null)" = "$(cat "$JOBS/start")" ] || fail=1 ;; esac
-    fi
-    if [ "$now" = 1 ] && [ "$(cat "$JOBS/kind" 2>/dev/null)" = inbox ]; then   # the run table is the fixed header of the inbox view: reload it when it changed
+    if jrun "$INB"; then   # the run table is the fixed header of the inbox view: reload it when it changed
       sg="$(inbox_summary | cksum)"; [ "$sg" = "$lsig" ] || { lsig=$sg; act="${act:+$act+}transform($self --focus {1} {4})"; }
     fi
     tb="$(tabs)"; [ "$tb" != "$lt" ] && act="${act:+$act+}change-list-label( $tb )"
     if [ -n "$act" ] && curl -s -m 2 -XPOST "127.0.0.1:$1" -d "$act" >/dev/null 2>&1; then
-      last=$cur; was=$now; wp=$np; lt=$tb
-      [ "$fail" = 0 ] || { sleep 1; curl -s -m 2 -XPOST "127.0.0.1:$1" -d "execute($self --jobfail)+transform($self --focus {1} {4})" >/dev/null 2>&1; }
+      last=$cur; was=$now; lt=$tb
+      if [ -n "$fails" ]; then   # as its own request after the main action: it must not be chained after a reload
+        sleep 1; fa=""; for d2 in $fails; do fa="$fa+execute($self --jobfail $d2)"; done
+        curl -s -m 2 -XPOST "127.0.0.1:$1" -d "${fa#+}+transform($self --focus {1} {4})" >/dev/null 2>&1
+      fi
     fi
     sleep 1
   done
@@ -431,17 +474,17 @@ case "${1:-}" in
   --focus)   # prints the fzf actions that pick the preview for PR $2, and for its post $3 when a history row gives one (called by transform on focus and on job start/end)
     pr=${2:-} sha=${3:-}
     if [ "$pr" = - ]; then exit; fi   # the column-title row is not a PR: the guard in the focus bind already stepped past it
-    if [ "$(cat "$JOBS/kind" 2>/dev/null)" = inbox ] && { [ -f "$JOBS/viewlog" ] || job_running; }; then
-      # an inbox is shown as a dashboard that the ticker refreshes, not as the raw stream. For the PR under review and in the log view the table stays fixed
-      # on top (fzf keeps ~N lines as a header) while the log under it follows the newest line and scrolls with J/K; any other PR gets the plain preview
-      if [ -f "$JOBS/viewlog" ] || { job_running && [ "$(jobpr)" = "$pr" ]; }; then
+    tgt="$(jtarget "$pr")"; if [ -n "$tgt" ] && ! jrun "$tgt"; then tgt=""; fi   # only a running job takes over the preview
+    if [ -n "$tgt" ] || [ -f "$JOBS/viewlog" ]; then
+      JD="${tgt:-$(featured)}"
+      if [ "$JD" = "$INB" ]; then
+        # an inbox is shown as a dashboard that the ticker refreshes, not as the raw stream. For a PR under review and in the log view the table stays fixed
+        # on top (fzf keeps ~N lines as a header) while the log under it follows the newest line and scrolls with J/K; any other PR gets the plain preview
         if [ -f "$JOBS/viewlog" ]; then lbl="INBOX RUN: K scrolls the log, v returns to the report"; else lbl="inbox run: K scrolls the log"; fi
-        echo "change-preview-label( $lbl )+change-preview-window(follow,~$(inbox_hlines))+change-preview($self --live)"
+        echo "change-preview-label( $lbl )+change-preview-window(follow,~$(inbox_hlines))+change-preview($self --live $pr)"
       else
-        echo "change-preview-label( report )+change-preview-window(nofollow,~0)+change-preview($self --preview $pr $sha)"
+        echo "change-preview-label( JOB LOG: newest line, K scrolls up, v returns to the report )+change-preview-window(follow,~$(review_hlines))+change-preview($self --live $pr)"
       fi
-    elif [ -f "$JOBS/viewlog" ] || { job_running && [ "$(jobpr)" = "$pr" ]; }; then
-      echo "change-preview-label( JOB LOG: newest line, K scrolls up, v returns to the report )+change-preview-window(follow,~$(review_hlines))+change-preview($self --live)"
     else
       echo "change-preview-label( report )+change-preview-window(nofollow,~0)+change-preview($self --preview $pr $sha)"
     fi
@@ -449,7 +492,7 @@ case "${1:-}" in
 
   --preview)   # preview of one PR: live job output, posting history, review report (of sha $3 when given, else the latest)
     pr=${2:-} sha=${3:-}; [ "$pr" != - ] || pr=""
-    if [ -f "$JOBS/viewlog" ]; then joblog; exit; fi
+    if [ -f "$JOBS/viewlog" ]; then joblog "$pr"; exit; fi
     if [ -z "$pr" ]; then   # an empty list: say so instead of failing
       case "$(curview)" in
         drafts) printf '\n  No pending drafts.\n\n  A draft you create with d waits here until you Submit or Discard it on GitHub.\n  Press 1 or esc to go back to the queue.\n' ;;
@@ -460,7 +503,7 @@ case "${1:-}" in
     fi
     printf '\033[1mPR #%s\033[0m\n' "$pr"
     jobpanel "$pr" && exit
-    if job_running && [ "$(cat "$JOBS/kind")" = inbox ]; then inbox_summary; printf '\033[2m  v shows the log\033[0m\n\n'; fi
+    if jrun "$INB"; then inbox_summary; printf '\033[2m  v shows the log\033[0m\n\n'; fi
     f=""; [ -z "$sha" ] || [ ! -f "$OUT/$pr/$sha.json" ] || f="$OUT/$pr/$sha.json"
     [ -n "$f" ] || f="$(latest "$pr")"
     res8=""; [ -n "$f" ] && res8="$(basename "$f" .json)"
@@ -475,17 +518,19 @@ case "${1:-}" in
     fi
     exit ;;
 
-  --live)   # streaming preview: job status + tail -f of its log; ends when the job ends (fzf follows the output)
-    if [ "$(cat "$JOBS/kind" 2>/dev/null)" = inbox ] && [ -s "$JOBS/log" ]; then   # an inbox: the run table is the fixed header (~N, see --focus), the log streams under it
+  --live)   # <pr>: streaming preview: job status + tail -f of its log; ends when the job ends (fzf follows the output)
+    pr=${2:-}; JD="$(jtarget "$pr")"; [ -n "$JD" ] || JD="$(featured)"
+    [ -n "$JD" ] || { printf '\n  No job has run yet.\n'; exit; }
+    if [ "$JD" = "$INB" ] && [ -s "$INB/log" ]; then   # an inbox: the run table is the fixed header (~N, see --focus), the log streams under it
       printf '%s\n\n' "$(inbox_summary)"; log_rule
     elif [ "$(review_hlines)" != 0 ]; then review_header
     else
-      printf '\033[33m%s\033[0m   \033[2m(x cancels · v toggles the log view)\033[0m\n\n' "$(jobline)"
+      printf '\033[33m%s\033[0m   \033[2m(x cancels · v toggles the log view)\033[0m\n\n' "$(jlabel "$JD")"
     fi
-    if ! job_running; then tail -n 200 "$JOBS/log" 2>/dev/null; exit; fi
-    tail -n 200 -f "$JOBS/log" & tp=$!
+    if ! jrun "$JD"; then tail -n 200 "$JD/log" 2>/dev/null; exit; fi
+    tail -n 200 -f "$JD/log" & tp=$!
     trap 'kill $tp 2>/dev/null' EXIT TERM
-    while job_running; do sleep 1; done; sleep 1
+    while jrun "$JD"; do sleep 1; done; sleep 1
     exit ;;
 
   --key)   # <r|d|x|i> <pr>: decides what the key does and prints the fzf actions to run (called through transform)
@@ -493,11 +538,16 @@ case "${1:-}" in
     refuse() {   # <label text> <level> <message>: short note in the title, full message in a modal
       flash "$1"; printf '%s\n%s\n' "$2" "$3" >"$JOBS/modal"; echo "execute($self --modal)"; exit
     }
-    busy() { refuse "busy: $(cat "$JOBS/kind")$(tagof "$(cat "$JOBS/pr")") is still running" Warning "A $(cat "$JOBS/kind")$(tagof "$(cat "$JOBS/pr")") job is already running, for $(printf '%02d:%02d' $(( ($(date +%s) - $(cat "$JOBS/start")) / 60 )) $(( ($(date +%s) - $(cat "$JOBS/start")) % 60 ))).
+    busy() {   # <job dir>: that job is still running
+      local d=$1 s; s=$(( $(date +%s) - $(cat "$d/start") ))
+      refuse "busy: $(cat "$d/kind")$(jtags "$d") is still running" Warning "A $(cat "$d/kind")$(jtags "$d") job is already running, for $(printf '%02d:%02d' $((s / 60)) $((s % 60))).
 
-Only one job runs at a time.
   x  cancels it
-  v  shows its log"; }
+  v  shows its log"
+    }
+    busycap() { refuse "busy: $(nrun) jobs running, MAX_PARALLEL is ${MAX_PARALLEL:-1}" Warning "$(nrun) jobs are already running, the most that MAX_PARALLEL=${MAX_PARALLEL:-1} allows.
+
+Wait for one to finish, or cancel one with x."; }
     goto() {   # <queue|drafts|history>: switch the list and refresh the tab title
       if [ "$1" = drafts ] && { [ ! -f "$DRAFTS" ] || [ $(( $(date +%s) - $(stat -f %m "$DRAFTS") )) -gt 20 ]; }; then
         refresh_drafts || refuse "could not read the drafts from GitHub" Error "Could not read your pending drafts from GitHub.
@@ -507,11 +557,12 @@ Check your connection and 'gh auth status', then try again."
       setview "$1"; echo "change-list-label( $(tabs) )+reload($self --render)"
     }
     case "$k" in
-      r) job_running && busy
+      r) o="$(jtarget "$pr")"; if [ -n "$o" ] && jrun "$o"; then busy "$o"; fi
+         [ "$(nrun)" -lt "${MAX_PARALLEL:-1}" ] || busycap
          echo "execute-silent($self --do review $pr)+transform($self --focus $pr)+reload($self --render)" ;;
       d) f="$(latest "$pr")"; res8=""; [ -n "$f" ] && res8="$(basename "$f" .json)"
          head8="$(awk -F'\t' -v p="$pr" '$1==p{split($3,a," "); print substr(a[2],1,8)}' "$CACHE")"
-         now=0; if job_running; then [ "$(jobpr)" != "$pr" ] || busy; now=1; fi   # a job on another PR does not block a post
+         now=0; if [ "$(nrun)" -gt 0 ]; then now=1; if pr_busy "$pr"; then busy "$(jtarget "$pr")"; fi; fi   # a job on another PR does not block a post
          if [ -z "$res8" ]; then
            refuse "#$pr has no review result: press r first" Warning "#$pr has no review result yet, so there is nothing to post.
 
@@ -530,9 +581,14 @@ Posting it again would add a duplicate.
          fi
          if [ "$now" = 1 ]; then echo "execute($self --do now $pr draft)+transform($self --focus $pr)+reload($self --render)"
          else echo "execute-silent($self --do draft $pr)+transform($self --focus $pr)+reload($self --render)"; fi ;;
-      x) job_running || refuse "no job is running" Info "No job is running, so there is nothing to cancel."
-         echo "execute-silent($self --do cancel)+transform($self --focus $pr)+reload($self --render)" ;;
-      i) job_running && busy
+      x) o="$(jtarget "$pr")"   # the job on this PR; else the inbox run, or the only job that runs
+         if [ -z "$o" ] || ! jrun "$o"; then
+           if jrun "$INB"; then o="$INB"; elif [ "$(nrun)" = 1 ]; then o="$(featured)"; else o=""; fi
+         fi
+         [ -n "$o" ] || refuse "no job to cancel here" Info "No job is running on this PR, so there is nothing to cancel."
+         echo "execute-silent($self --do cancel ${o##*/})+transform($self --focus $pr)+reload($self --render)" ;;
+      i) if jrun "$INB"; then busy "$INB"; fi
+         [ "$(nrun)" -lt "${MAX_PARALLEL:-1}" ] || busycap
          echo "execute($self --confirm inbox)+transform($self --focus $pr)" ;;
       1) goto queue ;;
       2) goto drafts ;;
@@ -559,7 +615,7 @@ Check your connection and 'gh auth status', then press R again."
                 *) echo "reload($self --list)" ;;   # the ticker refreshes the tab title with the new count
               esac ;;
       enter) case "$(curview)" in
-               drafts) { job_running && [ "$(jobpr)" = "$pr" ]; } && busy   # another PR's job does not block it
+               drafts) if pr_busy "$pr"; then busy "$(jtarget "$pr")"; fi   # another PR's job does not block it
                        echo "execute($self --draft-menu $pr)+transform($self --focus $pr)+reload($self --render)" ;;
                history) echo "execute-silent($self --do open $pr)" ;;   # a history row: open its PR
                *) echo "execute($self --act $pr)+transform($self --focus $pr)+reload($self --render)" ;;
@@ -567,10 +623,10 @@ Check your connection and 'gh auth status', then press R again."
     esac
     exit ;;
 
-  --jobfail)   # the last job failed: say why (from the exit code and the end of its log) and offer the log
-    cp "$JOBS/start" "$JOBS/failure-shown" 2>/dev/null
-    k="$(cat "$JOBS/kind" 2>/dev/null)"; ec="$(cat "$JOBS/exit" 2>/dev/null)"; pr="$(tagof "$(jobpr)")"
-    tail="$(tail -n 40 "$JOBS/log" 2>/dev/null)"
+  --jobfail)   # <job key>: that job failed: say why (from the exit code and the end of its log) and offer the log
+    d="$JOBS/j/${2:-}"; cp "$d/start" "$d/failure-shown" 2>/dev/null
+    k="$(cat "$d/kind" 2>/dev/null)"; ec="$(cat "$d/exit" 2>/dev/null)"; pr="$(tagof "$(cat "$d/pr" 2>/dev/null)")"
+    tail="$(tail -n 40 "$d/log" 2>/dev/null)"
     case "$ec" in
       142) why="It ran out of time (TIMEOUT is $((TIMEOUT / 60)) min) and was stopped." ;;
       75)  why="Another run is reviewing the same PR." ;;
@@ -583,7 +639,7 @@ Check your connection and 'gh auth status', then press R again."
 $why
 
 Last lines of the log:
-$(tail -n 6 "$JOBS/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
+$(tail -n 6 "$d/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
     c="$(box "✖ Error" red "$msg" "Show log" "Close")" || exit 0
     [ "${c%%,*}" != "Show log" ] || touch "$JOBS/viewlog"
     exit ;;
@@ -623,7 +679,7 @@ $(tail -n 6 "$JOBS/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
     esac
     case "$a" in
       open) "$self" --do open "$pr" ;;
-      *) if job_running; then "$self" --do submitnow "$pr" "$a"; else "$self" --do submit "$pr" "$a"; fi ;;
+      *) if [ "$(nrun)" -gt 0 ]; then "$self" --do submitnow "$pr" "$a"; else "$self" --do submit "$pr" "$a"; fi ;;
     esac
     exit ;;
 
@@ -645,11 +701,12 @@ $(tail -n 6 "$JOBS/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
     f="$(latest "$pr")"; res8=""; [ -n "$f" ] && res8="$(basename "$f" .json)"
     hdr="$(printf '\033[1m#%s\033[0m  %s\n%s\n\033[2m@%s · %s · head %s%s\033[0m\n%s' "$pr" "$status" "$title" "$author" "${opened%%_*}" "${sha:0:8}" "$([ "${base:--}" != - ] && echo " · baseline ${base:0:8}")" "$(poststatus "$pr" "$res8" "${sha:0:8}")")"
     item() { printf '%s\t%s\n' "$1" "$2"; }
-    busy_here=0; busy_other=0   # a job on this very PR blocks everything; a job on another PR only blocks starting a review
-    if job_running; then if [ "$(jobpr)" = "$pr" ]; then busy_here=1; else busy_other=1; fi; fi
+    busy_here=0; busy_other=0   # a job on this very PR blocks everything; full slots only block starting a review
+    tgt="$(jtarget "$pr")"   # busy_other: the MAX_PARALLEL slots are all taken by other PRs
+    if [ -n "$tgt" ] && jrun "$tgt"; then busy_here=1; elif [ "$(nrun)" -ge "${MAX_PARALLEL:-1}" ]; then busy_other=1; tgt="$(featured)"; fi
     list="$(
       if [ "$busy_here" = 1 ]; then
-        item cancel "Cancel the running $(cat "$JOBS/kind")$(tagof "$(cat "$JOBS/pr")")"; item live "View the live log"
+        item cancel "Cancel the running $(cat "$tgt/kind")$(jtags "$tgt")"; item live "View the live log"
       else
         if [ -n "$res8" ] && ! posted_same "$pr" "$res8"; then
           item draft "Post as draft"; item plain "Post plain comment"; item auto "Post with auto (approve or comment)"
@@ -659,7 +716,7 @@ $(tail -n 6 "$JOBS/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
           item draft "Post as draft"; item plain "Post plain comment"; item auto "Post with auto (approve or comment)"
         elif [ "$busy_other" = 0 ]; then item review "Review now (AI, runs in the background)"; fi
         if [ "$busy_other" = 1 ]; then
-          item cancel "Cancel the running $(cat "$JOBS/kind")$(tagof "$(jobpr)")"; item live "View the live log"
+          item cancel "Cancel the running $(cat "$tgt/kind")$(jtags "$tgt")"; item live "View the live log"
         fi
       fi
       item open "Open in browser")"
@@ -676,7 +733,8 @@ $(tail -n 6 "$JOBS/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
                --bind 'j:down,k:up,q:abort,J:preview-half-page-down,K:preview-half-page-up')" || exit 0
       [ "${c%%,*}" = Yes ] || exit 0 ;;
     esac
-    case "$a" in draft|plain|auto) [ "$busy_other" = 1 ] && { "$self" --do now "$pr" "$a"; exit; } ;; esac   # post now, beside the running job
+    case "$a" in draft|plain|auto) [ "$(nrun)" -gt 0 ] && { "$self" --do now "$pr" "$a"; exit; } ;; esac   # post now, beside the running job
+    [ "$a" != cancel ] || { "$self" --do cancel "${tgt##*/}"; exit; }
     "$self" --do "$a" "$pr"; exit ;;
 
   --act-preview)   # what an action will do; for posts: where this result stands, what was posted, then the real dry run
@@ -700,13 +758,13 @@ $(tail -n 6 "$JOBS/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
     case "${2:-}" in
       now)   # --do now <pr> <mode>: the post is short, so it does not need the job slot; the outcome is shown in a box
         pr="${3:-}"; mode="${4:-draft}"
-        if job_running && [ "$(jobpr)" = "$pr" ]; then printf 'Warning\n#%s is being worked on by a running job.\nWait for it, or cancel it with x.\n' "$pr" >"$JOBS/modal"; "$self" --modal; exit; fi
+        if pr_busy "$pr"; then printf 'Warning\n#%s is being worked on by a running job.\nWait for it, or cancel it with x.\n' "$pr" >"$JOBS/modal"; "$self" --modal; exit; fi
         printf '\033[2mposting #%s (%s)…\033[0m\n' "$pr" "$mode"
         out="$("$CMD/post" -e "$mode" "$pr" 2>&1)" && lvl=Info || lvl=Error
         printf '%s\n%s\n' "$lvl" "$(printf '%s' "$out" | tail -n 6 | cut -c1-150)" >"$JOBS/modal"; "$self" --modal; exit ;;
       submitnow)   # --do submitnow <pr> <action>: submit or discard a draft beside a running job; the outcome is shown in a box
         pr="${3:-}"; act="${4:-}"
-        if job_running && [ "$(jobpr)" = "$pr" ]; then printf 'Warning\n#%s is being worked on by a running job.\nWait for it, or cancel it with x.\n' "$pr" >"$JOBS/modal"; "$self" --modal; exit; fi
+        if pr_busy "$pr"; then printf 'Warning\n#%s is being worked on by a running job.\nWait for it, or cancel it with x.\n' "$pr" >"$JOBS/modal"; "$self" --modal; exit; fi
         printf '\033[2m%s #%s…\033[0m\n' "$act" "$pr"
         out="$("$CMD/submit-draft" "$pr" "$act" 2>&1)" && lvl=Info || lvl=Error
         if [ "$lvl" = Info ] && [ -f "$DRAFTS" ]; then   # the draft is gone from GitHub: drop its row now instead of waiting for a refresh
@@ -722,7 +780,8 @@ $(tail -n 6 "$JOBS/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
       viewlog-on|live) touch "$JOBS/viewlog" ;;
       viewlog) if [ -f "$JOBS/viewlog" ]; then rm -f "$JOBS/viewlog"; else touch "$JOBS/viewlog"; fi ;;
       open)   [ "$pr" = - ] || [ -z "$pr" ] || gh pr view "$pr" --repo "$REPO" --web ;;   # the only GitHub-specific line here
-      cancel) if job_running; then kill -- "-$(cat "$JOBS/pid")" 2>/dev/null; echo cancelled >"$JOBS/exit"; rm -f "$JOBS/pid" "$JOBS/flash"
+      cancel) d="$JOBS/j/$pr"   # --do cancel <job key>
+              if jrun "$d"; then kill -- "-$(cat "$d/pid")" 2>/dev/null; echo cancelled >"$d/exit"; rm -f "$d/pid" "$JOBS/flash"
               else flash "no job is running"; fi ;;
     esac
     exit ;;

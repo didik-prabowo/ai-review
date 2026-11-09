@@ -284,7 +284,7 @@ the queue in the background (a few seconds). Keys, in command mode:
 | `←` / `→` | Previous / next tab (while the search box is open they move the text cursor instead) |
 | `esc` | Back to the Queue tab (when the search box is open, the first `esc` only closes it) |
 | `p` | Jump to Drafts: PRs where you drafted a review that still waits for Submit (pressed again, back to the Queue) |
-| `x` | Cancel the running job |
+| `x` | Cancel the job on the PR under the cursor (else the inbox run, or the only job that runs) |
 | `enter` | Action screen for the PR (see below) |
 | `o` | Open the PR in the browser |
 | `/` | Search the queue (esc returns to command mode) |
@@ -362,6 +362,10 @@ stay aligned). For the inbox it is the PR being reviewed right now, read from th
 the inbox does; with the cursor on that PR the preview shows the live log, on other PRs it shows their reports; it appears within a second of starting the job and disappears when the job ends. The title shows the elapsed
 time. The marker is drawn from the cached queue, so it needs no network call.
 
+**Ready marker.** A green `●` in front of a row means the PR has a review result for its current head that was not posted yet (a
+draft counts as posted). Press `d` or enter on it. A result of an older commit gets no mark. It follows the job ending, and goes
+away once you post.
+
 **Messages are modals.** When a key cannot do what you asked, a box sized to its message appears in the middle of the screen,
 with the level (Info, Warning, Error) in its border, the reason and what to do next (the title also shows a short note for a few seconds). Press `enter`, `esc` or `q` to close it.
 It covers: `d` without a review result, with an outdated result, or for a result that was already posted; `r`, `d` or `i`
@@ -372,14 +376,15 @@ what happened (timeout, the AI wrote no valid result, the AI gateway refused or 
 of the log, and two buttons: **Show log** (opens the job log view) and **Close**. It appears only for a job that was running
 while the TUI was open, so old failures do not pop up when you start it.
 
-**Posting while another job runs.** Only one job runs at a time, but a post is short, so `d` and the action screen still post an
-existing result of a PR while a review or the inbox is busy with a *different* PR: it runs in the foreground and the outcome
-appears in a box (Info with the result line, or Error with the message). Starting a review waits for a free slot, so the
-action screen then offers no "Review", and a PR that the running job is working on is refused. This is what makes the inbox
+**Posting while another job runs.** A post is short, so `d` and the action screen post an existing result of a PR while any job
+is running: it runs in the foreground and the outcome appears in a box (Info with the result line, or Error with the message).
+A PR that a running job is working on is refused. Starting a review needs a free slot (see below), so when all slots are taken the
+action screen offers no "Review". This is what makes the inbox
 usable: PR 1 can be posted while PR 2 is still being reviewed.
 
-**Jobs never close the TUI.** `review`, `post` and the inbox run detached, one at a time. While a job runs, the title shows
-`⟳ review #123 03:21` and the preview of that PR streams its live output like `tail -f`, always on the newest line.
+**Jobs never close the TUI.** `review`, `post` and the inbox run detached. Up to `MAX_PARALLEL` run at once (reviews of different PRs, plus the inbox), each
+with its own live log; `r` on a PR that already has a job, or when all slots are taken, is refused. While jobs run, the title
+shows `⟳ review #123 03:21 · ⟳ review #124 01:05` and the preview of each PR streams its live output like `tail -f`, always on the newest line.
 Scroll up with `K` to read earlier output; the view then stays where you put it and does not jump (move the cursor away
 and back to follow again); when it ends the title shows `✓ ... done` or
 `✗ ... failed` for two minutes. A job keeps running if you quit the TUI. Its files are in `data/jobs/<repo>/`.
@@ -424,6 +429,7 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 | `RETRY_WAIT` | `60` | Seconds to wait between attempts |
 | `MAX_FAILS` | `2` | A PR that fails this many times at the same commit is skipped until a new commit |
 | `MAX_PR` | `5` | Max PRs per run per repo |
+| `MAX_PARALLEL` | `3` | Reviews of different PRs run at the same time in `rvw inbox`; `1` = one after the other. Each PR has its own worktree and lock. Mind the AI rate limits and memory |
 | `MIN_CONF` | `90` | Only findings with confidence >= this are posted |
 | `TEMPLATE` | `templates/pr-review-01.md` | Report format, relative to the tool folder |
 | `TEAM_AUTHORS` | per repo | GitHub logins (lowercase) whose PRs are reviewed; empty means all authors |
