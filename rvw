@@ -61,6 +61,12 @@ inbox_prs() {   # the PRs the inbox run has in flight now, from its log: started
   grep -aE '^#[0-9]+ (NEW|UPDATED) @|^#[0-9]+ took ' "$INB/log" 2>/dev/null |
     awk '{ p = substr($1, 2) } / took / { delete s[p]; next } { s[p] = 1; o[n++] = p } END { for (i = 0; i < n; i++) if (o[i] in s) { print o[i]; delete s[o[i]] } }'
 }
+inbox_todo() {   # the PRs the running inbox still has to review (planned, no "took" line yet): they are the inbox's, running or waiting
+  jrun "$INB" || return 0
+  awk '/^plan \(/ { for (i = 2; i <= NF; i++) if ($i ~ /^#[0-9]+$/) { p = substr($i, 2); if (!(p in seen)) { seen[p] = 1; o[n++] = p } } next }
+       /^#[0-9]+ took / { took[substr($1, 2)] = 1 }
+       END { for (i = 0; i < n; i++) if (!(o[i] in took)) print o[i] }' "$INB/log" 2>/dev/null
+}
 runprs() { local d; for d in $(jdirs); do if [ "$d" != "$INB" ] && jrun "$d"; then cat "$d/pr"; fi; done; inbox_prs; }   # PRs with a job running now
 jtarget() {   # <pr>: the job dir working on that PR: the inbox run while it has the PR in flight, else the PR's own job (running or the last one); empty = none
   case "${1:-}" in ""|-) return 0 ;; esac
@@ -353,16 +359,19 @@ box() {   # <label> <colour> <message> <button>...: a box sized to its content, 
     --bind 'j:down,k:up,q:abort,esc:abort,ctrl-c:abort' | sed 's/^ *//'
 }
 
-inbox_form() {   # one centred form with two dropdowns (post mode, max PRs) and Start/Cancel; sets MODE and NUM, returns 1 on cancel
+inbox_form() {   # one centred form with three dropdowns (post mode, max PRs, parallel reviews) and Start/Cancel; sets MODE, NUM and PAR, returns 1 on cancel
   local LC_ALL=en_US.UTF-8   # string lengths below count characters, not bytes
   local E=$'\033' RS=$'\033[0m' DIM=$'\033[2m' B=$'\033[1m' BC=$'\033[38;5;67m' SKY='48;2;137;220;235'
-  local modes nums mi=0 ni=0 f=0 open=-1 oi=0 key k k2 rows cols w=76 t l r=0 m n d warn q x cnt fr0 fr1
+  local modes nums pars mi=0 ni=0 pi=0 f=0 open=-1 oi=0 key k k2 rows cols w=76 t l r=0 m n d warn q x cnt fr0 fr1 fr2 sel fr p
   modes=($(printf '%s\n' "${POST_EVENT:-draft}" draft comment approve request-changes auto | awk '!seen[$0]++'))
   nums=($(printf '%s\n' "$MAX_PR" 1 2 3 5 10 15 | awk '!seen[$0]++' | sort -n))
   for x in "${!nums[@]}"; do [ "${nums[$x]}" = "$MAX_PR" ] && ni=$x; done
+  pars=($(printf '%s\n' "${MAX_PARALLEL:-1}" 1 2 3 4 5 | awk '!seen[$0]++' | sort -n))
+  for x in "${!pars[@]}"; do [ "${pars[$x]}" = "${MAX_PARALLEL:-1}" ] && pi=$x; done
+  plab() { if [ "$1" = 1 ]; then echo "1 (one by one)"; else echo "$1 at the same time"; fi; }
   q="$(cat "$CACHE" 2>/dev/null | wc -l | tr -d ' ')"
   read -r rows cols < <(stty size </dev/tty 2>/dev/null); rows=${rows:-30}; cols=${cols:-100}
-  t=$(( (rows - 17) / 2 )); l=$(( (cols - w) / 2 ))
+  t=$(( (rows - 20) / 2 )); l=$(( (cols - w) / 2 ))
   FORM_TTY="$(stty -g </dev/tty)"; stty -echo </dev/tty   # keys pressed between reads must not echo into the box
   printf '%s[?1049h' "$E" >/dev/tty   # own alternate screen: fzf leaves its own while running execute, so nothing may be drawn on the normal one
   FORM_ON=1
@@ -384,7 +393,7 @@ inbox_form() {   # one centred form with two dropdowns (post mode, max PRs) and 
   button() { if [ "$2" = 1 ]; then printf '%s[1;30;%sm  %-7s  %s' "$E" "$SKY" "$1" "$RS"; else printf '%s[38;5;250;48;5;238m  %-7s  %s' "$E" "$1" "$RS"; fi; }
   chip() { printf '%s[7m %s %s %s  ' "$E" "$1" "$RS" "$2"; }
   while :; do
-    m=${modes[$mi]} n=${nums[$ni]} warn=""
+    m=${modes[$mi]} n=${nums[$ni]} p=${pars[$pi]} warn=""
     case "$m" in
       draft) d="Only you see it. Submit it later from the Drafts tab." ;;
       comment) d="Submitted at once as a Comment." ;;
@@ -392,8 +401,8 @@ inbox_form() {   # one centred form with two dropdowns (post mode, max PRs) and 
       request-changes) d="Submitted at once as Request changes." ;;
       auto) d="Approve if verdict is good and CI green; else Comment."; warn="! Approve goes out in your name." ;;
     esac
-    hint="Up to $((TIMEOUT / 60)) min each, in the background."
-    [ "$open" -lt 0 ] || { d=""; warn=""; hint=""; }   # the open list would sit on top of these lines
+    hint="Up to $((TIMEOUT / 60)) min each, in the background."; phint="Mind the AI rate limit; 1 = one after the other."
+    [ "$open" -lt 0 ] || { d=""; warn=""; hint=""; phint=""; }   # the open list would sit on top of these lines
     r=0
     {
       printf '%s[?25l' "$E"
@@ -408,18 +417,22 @@ inbox_form() {   # one centred form with two dropdowns (post mode, max PRs) and 
       fr1=$r; line "  $(printf '%-17s' 'Max PRs')$(field "$n" $([ "$f" = 1 ] && echo 1 || echo 0))"
       line "                   ${DIM}${hint}${RS}"
       line ""
-      line "                   $(button Start $([ "$f" = 2 ] && echo 1 || echo 0))  $(button Cancel $([ "$f" = 3 ] && echo 1 || echo 0))"
+      fr2=$r; line "  $(printf '%-17s' 'Parallel')$(field "$(plab "$p")" $([ "$f" = 2 ] && echo 1 || echo 0))"
+      line "                   ${DIM}${phint}${RS}"
+      line ""
+      line "                   $(button Start $([ "$f" = 3 ] && echo 1 || echo 0))  $(button Cancel $([ "$f" = 4 ] && echo 1 || echo 0))"
       line ""
       line ""
       edge ├ ┤
       line "  $(chip '↑↓' move)$(chip '←→' change)$(chip enter select)$(chip esc back)$(chip q cancel)"
       edge ╰ ╯
       if [ "$open" -ge 0 ]; then   # the dropdown list opens right under its field
-        if [ "$open" = 0 ]; then cnt=${#modes[@]}; else cnt=${#nums[@]}; fi
+        case "$open" in 0) cnt=${#modes[@]}; sel=$mi; fr=$fr0 ;; 1) cnt=${#nums[@]}; sel=$ni; fr=$fr1 ;; *) cnt=${#pars[@]}; sel=$pi; fr=$fr2 ;; esac
         for ((x = 0; x < cnt; x++)); do
-          local item mark=" "; if [ "$open" = 0 ]; then item=${modes[$x]}; [ "$x" = "$mi" ] && mark="✓"; else item=${nums[$x]}; [ "$x" = "$ni" ] && mark="✓"; fi
-          if [ "$x" = "$oi" ]; then printf '%s[%d;%dH%s[1;30;%sm %s %-26s %s' "$E" $((t + $( [ "$open" = 0 ] && echo $fr0 || echo $fr1 ) + 1 + x)) $((l + 20)) "$E" "$SKY" "$mark" "$item" "$RS"
-          else printf '%s[%d;%dH%s[37;48;5;237m %s %-26s %s' "$E" $((t + $( [ "$open" = 0 ] && echo $fr0 || echo $fr1 ) + 1 + x)) $((l + 20)) "$E" "$mark" "$item" "$RS"; fi
+          local item mark=" "; case "$open" in 0) item=${modes[$x]} ;; 1) item=${nums[$x]} ;; *) item="$(plab "${pars[$x]}")" ;; esac
+          [ "$x" = "$sel" ] && mark="✓"
+          if [ "$x" = "$oi" ]; then printf '%s[%d;%dH%s[1;30;%sm %s %-26s %s' "$E" $((t + fr + 1 + x)) $((l + 20)) "$E" "$SKY" "$mark" "$item" "$RS"
+          else printf '%s[%d;%dH%s[37;48;5;237m %s %-26s %s' "$E" $((t + fr + 1 + x)) $((l + 20)) "$E" "$mark" "$item" "$RS"; fi
         done
       fi
     } >/dev/tty
@@ -433,25 +446,27 @@ inbox_form() {   # one centred form with two dropdowns (post mode, max PRs) and 
       case "$key" in
         up) oi=$(( (oi + cnt - 1) % cnt )) ;;
         down) oi=$(( (oi + 1) % cnt )) ;;
-        enter) if [ "$open" = 0 ]; then mi=$oi; else ni=$oi; fi; f=$open; open=-1 ;;
+        enter) case "$open" in 0) mi=$oi ;; 1) ni=$oi ;; *) pi=$oi ;; esac; f=$open; open=-1 ;;
         esc|q) open=-1 ;;
       esac
     else
       case "$key" in
-        up) f=$(( (f + 3) % 4 )) ;;
-        down) f=$(( (f + 1) % 4 )) ;;
+        up) f=$(( (f + 4) % 5 )) ;;
+        down) f=$(( (f + 1) % 5 )) ;;
         left|right)
           case "$f" in
             0) if [ "$key" = right ]; then mi=$(( (mi + 1) % ${#modes[@]} )); else mi=$(( (mi + ${#modes[@]} - 1) % ${#modes[@]} )); fi ;;
             1) if [ "$key" = right ]; then ni=$(( (ni + 1) % ${#nums[@]} )); else ni=$(( (ni + ${#nums[@]} - 1) % ${#nums[@]} )); fi ;;
-            *) f=$(( f == 2 ? 3 : 2 )) ;;
+            2) if [ "$key" = right ]; then pi=$(( (pi + 1) % ${#pars[@]} )); else pi=$(( (pi + ${#pars[@]} - 1) % ${#pars[@]} )); fi ;;
+            *) f=$(( f == 3 ? 4 : 3 )) ;;
           esac ;;
         enter)
           case "$f" in
             0) open=0; oi=$mi ;;
             1) open=1; oi=$ni ;;
-            2) MODE=${modes[$mi]}; NUM=${nums[$ni]}; return 0 ;;
-            3) return 1 ;;
+            2) open=2; oi=$pi ;;
+            3) MODE=${modes[$mi]}; NUM=${nums[$ni]}; PAR=${pars[$pi]}; return 0 ;;
+            4) return 1 ;;
           esac ;;
         esc|q) return 1 ;;
       esac
@@ -528,8 +543,17 @@ case "${1:-}" in
       printf '\033[33m%s\033[0m   \033[2m(x cancels · v toggles the log view)\033[0m\n\n' "$(jlabel "$JD")"
     fi
     if ! jrun "$JD"; then tail -n 200 "$JD/log" 2>/dev/null; exit; fi
-    tail -n 200 -f "$JD/log" & tp=$!
-    trap 'kill $tp 2>/dev/null' EXIT TERM
+    plog=""   # a PR the inbox is reviewing: show its own AI stream, not the log of the whole run (all the PRs mixed)
+    if [ "$JD" = "$INB" ] && inbox_prs | grep -qx "$pr"; then plog="$(ls -t "$OUT/$pr"/*.log 2>/dev/null | grep -v '\.codegraph\.log$' | head -1)"; fi
+    if [ -n "$plog" ]; then
+      tpf="$(mktemp)"
+      # the stream is mostly thinking_tokens events (12k of 12k lines): keep only the assistant ones, from the start of the file
+      { tail -n +1 -f "$plog" & echo $! >"$tpf"; wait; } | grep -a --line-buffered '"type":"assistant"' | jq -r --unbuffered "$STREAM_JQ" 2>/dev/null & tp=$!
+      trap 'kill $tp $(cat "$tpf") 2>/dev/null; rm -f "$tpf"' EXIT TERM
+    else
+      tail -n 200 -f "$JD/log" & tp=$!
+      trap 'kill $tp 2>/dev/null' EXIT TERM
+    fi
     while jrun "$JD"; do sleep 1; done; sleep 1
     exit ;;
 
@@ -558,6 +582,10 @@ Check your connection and 'gh auth status', then try again."
     }
     case "$k" in
       r) o="$(jtarget "$pr")"; if [ -n "$o" ] && jrun "$o"; then busy "$o"; fi
+         if inbox_todo | grep -qx "$pr"; then refuse "busy: #$pr is waiting in the running inbox" Warning "#$pr is queued in the running inbox, which will review it itself.
+
+  x  cancels the inbox
+  v  shows its log"; fi
          [ "$(nrun)" -lt "${MAX_PARALLEL:-1}" ] || busycap
          echo "execute-silent($self --do review $pr)+transform($self --focus $pr)+reload($self --render)" ;;
       d) f="$(latest "$pr")"; res8=""; [ -n "$f" ] && res8="$(basename "$f" .json)"
@@ -650,10 +678,10 @@ $(tail -n 6 "$d/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
     box "$ic $lvl" "$col" "$msg" "OK" >/dev/null
     exit ;;
 
-  --confirm)   # inbox options form: how results are posted and how many PRs; enter starts the run
+  --confirm)   # inbox options form: how results are posted, how many PRs and how many run at once; enter starts the run
     case "${2:-}" in
       inbox) inbox_form || exit 0
-             "$self" --do inbox - "$MODE" "$NUM" ;;
+             "$self" --do inbox - "$MODE" "$NUM" "$PAR" ;;
       *) exit 64 ;;
     esac
     exit ;;
@@ -703,7 +731,8 @@ $(tail -n 6 "$d/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
     item() { printf '%s\t%s\n' "$1" "$2"; }
     busy_here=0; busy_other=0   # a job on this very PR blocks everything; full slots only block starting a review
     tgt="$(jtarget "$pr")"   # busy_other: the MAX_PARALLEL slots are all taken by other PRs
-    if [ -n "$tgt" ] && jrun "$tgt"; then busy_here=1; elif [ "$(nrun)" -ge "${MAX_PARALLEL:-1}" ]; then busy_other=1; tgt="$(featured)"; fi
+    if [ -n "$tgt" ] && jrun "$tgt"; then busy_here=1; elif inbox_todo | grep -qx "$pr"; then busy_other=1; tgt=$INB   # queued in the running inbox: it reviews it itself
+    elif [ "$(nrun)" -ge "${MAX_PARALLEL:-1}" ]; then busy_other=1; tgt="$(featured)"; fi
     list="$(
       if [ "$busy_here" = 1 ]; then
         item cancel "Cancel the running $(cat "$tgt/kind")$(jtags "$tgt")"; item live "View the live log"
@@ -776,7 +805,7 @@ $(tail -n 6 "$d/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
       plain)  job_start "post plain" "$pr" "$CMD/post" -e plain "$pr" ;;
       auto)   job_start "post auto" "$pr" "$CMD/post" -e auto "$pr" ;;
       submit) job_start "submit ${4:-}" "$pr" "$CMD/submit-draft" "$pr" "${4:-}" ;;   # --do submit <pr> <action>
-      inbox)  job_start inbox - env VERBOSE=1 POST_EVENT="${4:-${POST_EVENT:-draft}}" MAX_PR="${5:-$MAX_PR}" "$CMD/rvw-inbox" ;;   # --do inbox - <mode> <max>, picked in --confirm
+      inbox)  job_start inbox - env VERBOSE=1 POST_EVENT="${4:-${POST_EVENT:-draft}}" MAX_PR="${5:-$MAX_PR}" MAX_PARALLEL="${6:-${MAX_PARALLEL:-1}}" "$CMD/rvw-inbox" ;;   # --do inbox - <mode> <max> <parallel>, picked in --confirm
       viewlog-on|live) touch "$JOBS/viewlog" ;;
       viewlog) if [ -f "$JOBS/viewlog" ]; then rm -f "$JOBS/viewlog"; else touch "$JOBS/viewlog"; fi ;;
       open)   [ "$pr" = - ] || [ -z "$pr" ] || gh pr view "$pr" --repo "$REPO" --web ;;   # the only GitHub-specific line here
