@@ -92,17 +92,22 @@ if [ -n "$ref" ]; then
   for c in show log grep ls-tree cat-file; do tools="$tools,Bash(git -C $REFERENCE_DIR $c:*)"; done
   tools="$tools,Bash(git -C $REFERENCE_DIR fetch origin $REFERENCE_BRANCH:*)"
 fi
-if [ "${VERBOSE:-0}" = 1 ]; then   # live: every AI step is shown in the terminal, the raw log is still saved
-  (cd "$cwd" && "${guard[@]}" "$CLAUDE_BIN" -p "$p" --add-dir "$BASE_DIR" ${addref[@]+"${addref[@]}"} --allowedTools "$tools" --settings "$settings" \
-    --verbose --output-format stream-json </dev/null) | tee "$pfx.log" |
-  jq -r --unbuffered 'select(.type=="assistant") | (if .parent_tool_use_id then "   ↳ " else "" end) as $i | .message.content[]
-    | if .type=="text" then $i + "💬 " + .text
-      elif .type=="tool_use" then $i + "🔧 " + .name + ": " + (((.input.subagent_type // "") + " " + ((.input.description // .input.command // .input.file_path // .input.pattern // (.input|tostring)) | tostring)) | ltrimstr(" ") | .[0:160])
-      else empty end'
-else
-  (cd "$cwd" && "${guard[@]}" "$CLAUDE_BIN" -p "$p" --add-dir "$BASE_DIR" ${addref[@]+"${addref[@]}"} --allowedTools "$tools" --settings "$settings") \
-    >"$pfx.log" 2>&1 </dev/null
-fi
+run_ai() {
+  if [ "${VERBOSE:-0}" = 1 ]; then   # live: every AI step is shown in the terminal, the raw log is still saved
+    (cd "$cwd" && "${guard[@]}" "$CLAUDE_BIN" -p "$p" --add-dir "$BASE_DIR" ${addref[@]+"${addref[@]}"} --allowedTools "$tools" --settings "$settings" \
+      --verbose --output-format stream-json </dev/null) | tee "$pfx.log" |
+    jq -r --unbuffered 'select(.type=="assistant") | (if .parent_tool_use_id then "   ↳ " else "" end) as $i | .message.content[]
+      | if .type=="text" then $i + "💬 " + .text
+        elif .type=="tool_use" then $i + "🔧 " + .name + ": " + (((.input.subagent_type // "") + " " + ((.input.description // .input.command // .input.file_path // .input.pattern // (.input|tostring)) | tostring)) | ltrimstr(" ") | .[0:160])
+        else empty end'
+  else
+    (cd "$cwd" && "${guard[@]}" "$CLAUDE_BIN" -p "$p" --add-dir "$BASE_DIR" ${addref[@]+"${addref[@]}"} --allowedTools "$tools" --settings "$settings") \
+      >"$pfx.log" 2>&1 </dev/null
+  fi
+}
+SECONDS=0; run_ai
+# the AI sometimes ends its turn with an empty result and no JSON (seen after a long think): once more, unless the time is already used up
+if ! jq -e . "$res" >/dev/null 2>&1 && [ "$SECONDS" -lt "$TIMEOUT" ]; then echo "#$pr: no result after ${SECONDS}s, trying once more" >&2; run_ai; fi
 
 "$DIR/usage" --one "$pfx.log" 2>/dev/null | jq -c --argjson cg "$cg" '. + {codegraph: ($cg == 1)}' >"$pfx.usage.json" 2>/dev/null   # token summary kept next to the result: the raw log is deleted after LOG_DAYS
 [ -s "$pfx.usage.json" ] || rm -f "$pfx.usage.json"
