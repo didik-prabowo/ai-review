@@ -107,7 +107,12 @@ run_ai() {
 }
 SECONDS=0; run_ai
 # the AI sometimes ends its turn with an empty result and no JSON (seen after a long think): once more, unless the time is already used up
-if ! jq -e . "$res" >/dev/null 2>&1 && [ "$SECONDS" -lt "$TIMEOUT" ]; then echo "#$pr: no result after ${SECONDS}s, trying once more" >&2; run_ai; fi
+if ! jq -e . "$res" >/dev/null 2>&1 && [ "$SECONDS" -lt "$TIMEOUT" ]; then echo "#$pr: no result after ${SECONDS}s, trying once more" >&2
+  p="$p
+
+The previous attempt ended right after loading a skill, with no result file. After a skill loads, carry out all of its steps now, and do not end your turn before $res exists."
+  run_ai
+fi
 
 "$DIR/usage" --one "$pfx.log" 2>/dev/null | jq -c --argjson cg "$cg" '. + {codegraph: ($cg == 1)}' >"$pfx.usage.json" 2>/dev/null   # token summary kept next to the result: the raw log is deleted after LOG_DAYS
 [ -s "$pfx.usage.json" ] || rm -f "$pfx.usage.json"
