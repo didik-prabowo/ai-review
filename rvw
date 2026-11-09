@@ -46,7 +46,7 @@ CMD="${UI_CMD_DIR:-$DIR}"                  # where list-prs/review/post/posted l
 CACHE="$BASE_DIR/queue-$REPO_CFG.tsv"
 DRAFTS="$BASE_DIR/drafts-$REPO_CFG.tsv"
 JOBS="$BASE_DIR/jobs/$REPO_CFG"; mkdir -p "$JOBS"
-touch "$CACHE" "$DRAFTS" "$OUT/posted.jsonl"   # a repo with no queue, drafts or posts yet: empty files instead of "No such file" on every redraw
+for f in "$CACHE" "$DRAFTS" "$OUT/posted.jsonl"; do [ -e "$f" ] || : >"$f"; done   # a repo with no queue, drafts or posts yet: empty files instead of "No such file" on every redraw (never touch an existing one: its age says when it was refreshed)
 self="$DIR/rvw"
 latest() { ls -t "$OUT/$1"/????????.json 2>/dev/null | head -1; }
 
@@ -229,8 +229,9 @@ history_rows() {   # posts of this repo grouped per PR (newest PR first) in the 
                    # with the date and the tokens of that commit's review (from <sha8>.usage.json; blank when there is none).
                    # A draft that was later submitted at the same commit is one review: "draft → approve", dated at the submit.
   [ -f "$OUT/posted.jsonl" ] || return 0
-  local U; U="$(jq -n -c 'reduce inputs as $u ({}; .[(input_filename | capture("/(?<pr>[0-9]+)/(?<sha>[0-9a-f]+)\\.usage\\.json$") | .pr + "/" + .sha)] = $u)' "$OUT"/*/*.usage.json 2>/dev/null)"
-  jq -rs --argjson U "${U:-{\}}" '
+  local U A; A="$(jq -R -s 'split("\n") | map(select(length > 0) | split("\t")) | map({(.[0]): .[1]}) | add // {}' "$OUT/authors.tsv" 2>/dev/null)"
+  U="$(jq -n -c 'reduce inputs as $u ({}; .[(input_filename | capture("/(?<pr>[0-9]+)/(?<sha>[0-9a-f]+)\\.usage\\.json$") | .pr + "/" + .sha)] = $u)' "$OUT"/*/*.usage.json 2>/dev/null)"
+  jq -rs --argjson U "${U:-{\}}" --argjson A "${A:-{\}}" '
     def col: if . == "approve" then "32" elif . == "draft" then "33" elif . == "comment" then "36" else "0" end;
     def merge: reduce (sort_by(.time)[]) as $e ([];
       if $e.event != "draft" and $e.event != "plain" then   # a plain comment never submits a draft
@@ -242,6 +243,7 @@ history_rows() {   # posts of this repo grouped per PR (newest PR first) in the 
     def tsv($pr; $d; $s): [($pr | tostring), $d, "\($pr) - POSTED - - - -", $s] | @tsv;
     def num: "\u001b[1m#\(.pr)\u001b[0m" + (" " * (8 - ("#\(.pr)" | length)));
     def cnt: ("\(.findings) findings") as $f | $f + (" " * (12 - ($f | length)));
+    def who: ($A[(.pr | tostring)] // null) as $a | ((if $a then "@" + $a else "" end)[:18]) as $s | "\u001b[2m" + $s + (" " * (19 - ($s | length))) + "\u001b[0m";
     def when: "\u001b[2m\(.time[5:])\u001b[0m";
     def detail: "\(.sha[:8])  " + cnt;
     def h($n): if $n >= 1e6 then "\((($n / 1e6) * 100 | round) / 100)M" elif $n >= 1e3 then "\((($n / 1e3) * 10 | round) / 10)K" else "\($n)" end;
@@ -255,9 +257,17 @@ history_rows() {   # posts of this repo grouped per PR (newest PR first) in the 
     | ([$g[][] | lab | length] | max + 1) as $w
     | $g[]
     | (.[0] as $a | ("\(length) review" + (if length == 1 then "" else "s" end)) as $r | (total) as $t
-       | tsv($a.pr; ($a | num) + "\u001b[1m\($r)\u001b[0m" + (" " * ([5 + $w + 22 - 8 - ($r | length), 1] | max)) + (if $t and length > 1 then tok($t) else "" end); ""))
+       | tsv($a.pr; ($a | num) + ($a | who) + "\u001b[1m\($r)\u001b[0m" + (" " * ([5 + $w + 22 - 8 - 19 - ($r | length), 1] | max)) + (if $t and length > 1 then tok($t) else "" end); ""))
       , (length as $n | to_entries[] | .key as $k | .value
          | tsv(.pr; "  \u001b[2m" + (if $k == $n - 1 then "└─" else "├─" end) + "\u001b[0m " + ev($w) + detail + tok(usage) + when; .sha[:8]))' "$OUT/posted.jsonl"
+}
+fill_authors() {   # PR -> author for the history tab (posted.jsonl has none): the missing ones in one GraphQL call, kept in $OUT/authors.tsv
+  local f="$OUT/authors.tsv" prs q p; [ -f "$OUT/posted.jsonl" ] || return 0; touch "$f"
+  prs="$(jq -r .pr "$OUT/posted.jsonl" | sort -un | tail -60 | while read -r p; do grep -q "^$p"$'\t' "$f" || echo "$p"; done)"
+  [ -n "$prs" ] || return 0
+  q='query($o:String!,$r:String!){repository(owner:$o,name:$r){'; for p in $prs; do q+="p$p: pullRequest(number:$p){author{login}} "; done; q+='}}'
+  gh api graphql -f query="$q" -f o="${REPO%/*}" -f r="${REPO#*/}" </dev/null 2>/dev/null |
+    jq -r '(.data.repository // {}) | to_entries[] | select(.value != null) | [.key[1:], (.value.author.login // "ghost")] | @tsv' >>"$f" 2>/dev/null || true
 }
 refresh_drafts() {   # my pending drafts (waiting for Submit) -> $DRAFTS, in the same 3-field format as the queue
   local raw pr created url title; raw="$("$CMD/list-drafts")" || return 1
@@ -288,7 +298,7 @@ list_header() {   # the two fixed rows above every view (fzf --header-lines=2): 
   printf '\t\t\n\t\033[1;36m%s\033[0m\t\n' "$1"
 }
 render() {   # the cached queue; the PR whose review or post is running gets a yellow ⟳, the others stay aligned
-  if [ -f "$JOBS/view-history" ]; then list_header "  PR       REVIEW"; history_rows; return; fi                 # h toggles the posting-history view
+  if [ -f "$JOBS/view-history" ]; then list_header "  PR       AUTHOR             REVIEW"; history_rows; return; fi                 # h toggles the posting-history view
   if [ -f "$JOBS/view-drafts" ]; then list_header "  PR       DRAFT"; cat "$DRAFTS" 2>/dev/null; return; fi   # p toggles the pending-drafts view
   list_header "  PR      STATUS   OPENED            AUTHOR            TITLE"   # widths follow the row format in --list
   # a post (also one made by a running inbox) records "PR handled at this commit" in $STATE: drop those rows now, instead of waiting for
@@ -573,11 +583,12 @@ case "${1:-}" in
 
 Wait for one to finish, or cancel one with x."; }
     goto() {   # <queue|drafts|history>: switch the list and refresh the tab title
-      if [ "$1" = drafts ] && { [ ! -f "$DRAFTS" ] || [ $(( $(date +%s) - $(stat -f %m "$DRAFTS") )) -gt 20 ]; }; then
+      if [ "$1" = drafts ] && { [ ! -f "$JOBS/drafts-count" ] || [ $(( $(date +%s) - $(stat -f %m "$DRAFTS") )) -gt 20 ]; }; then
         refresh_drafts || refuse "could not read the drafts from GitHub" Error "Could not read your pending drafts from GitHub.
 
 Check your connection and 'gh auth status', then try again."
       fi
+      [ "$1" != history ] || fill_authors
       setview "$1"; echo "change-list-label( $(tabs) )+reload($self --render)"
     }
     case "$k" in
@@ -639,7 +650,7 @@ Posting it again would add a duplicate.
 
 Check your connection and 'gh auth status', then press R again."
                         echo "change-list-label( $(tabs) )+reload($self --render)" ;;
-                history) echo "change-list-label( $(tabs) )+reload($self --render)" ;;
+                history) fill_authors; echo "change-list-label( $(tabs) )+reload($self --render)" ;;
                 *) echo "reload($self --list)" ;;   # the ticker refreshes the tab title with the new count
               esac ;;
       enter) case "$(curview)" in
