@@ -73,8 +73,8 @@ else
   # how many numbered items the report's Findings list has (the AI may list more than the posted findings: low confidence ones are not posted)
   m="$(sed -n '/^### .*Findings/,/^### /p' <<<"$report" | grep -c '^[-*] ' || true)"
   body="$(jq -nr --arg u "https://github.com/$REPO" --arg sha "$sha" --arg rep "$report" --argjson m "${m:-0}" --argjson ni "$(jq length <<<"$inline")" --argjson no "$(jq length <<<"$rest")" --argjson ik "$(jq -c '[.[] | {p: .path, l: .line}]' <<<"$inline")" \
-    '(([$m, $ni + $no, $ni] | max) as $t | if $ni == $t then "_\($ni) temuan di bawah ini juga ditandai langsung di baris kodenya (tab Files changed)._"
-      else "_\($ni) dari \($t) temuan di bawah ini juga ditandai langsung di baris kodenya (tab Files changed); sisanya hanya tertulis di sini._" end) as $note
+    '(([$m, $ni + $no, $ni] | max) as $t | if $ni == $t then "_\($ni) temuan baru di bawah ini juga ditandai langsung di baris kodenya (tab Files changed)._"
+      else "_\($ni) dari \($t) temuan baru di bawah ini juga ditandai langsung di baris kodenya (tab Files changed); sisanya di luar perubahan PR, jadi hanya tertulis di sini. Balasan thread dan komentar review sebelumnya tidak dihitung._" end) as $note
      | ($rep | split("\n") | [foreach .[] as $l (false; if ($l | test("^### ")) then ($l | test("Findings")) else . end; [$l, .])] | map(. as [$l, $in] | if $in and ($l | test("^[-*] ")) and ([$l | match("`([^`:]+):([0-9]+)(?:-([0-9]+))?`"; "g").captures | map(.string)] | any(.[]; . as $c | any($ik[]; (.p as $p | $p == $c[0] or ($p | endswith("/" + $c[0])) or ($c[0] | endswith("/" + $p))) and ($c[1] | tonumber) <= .l and .l <= (($c[2] // $c[1]) | tonumber)))) then $l + " 💬 inline" else $l end) | join("\n")) as $rm
      | (if $ni == 0 then $rep
         elif ($rm | test("(^|\n)### [^\n]*Findings")) then ($rm | sub("(?<h>(^|\n)### [^\n]*Findings[^\n]*\n)"; "\(.h)\n\($note)\n"))
