@@ -4,7 +4,7 @@
 # State besides the queue cache: data/jobs/<repo>/j/<pr>/ (one dir per job, the inbox run is j/inbox). Every action goes through
 # list-prs / review / post / posted.
 #   REPO_CFG=myrepo rvw
-#   r review (background) · d draft (only for a current, unposted result) · i inbox (asks first) · x cancel job
+#   c clear merged PRs · r review (background) · d draft (only for a current, unposted result) · i inbox (asks first) · x cancel job
 #   v job log · o browser · enter actions · / find · q quit
 #   J/K scroll preview · R reload queue (also ctrl-r) · h history · p pending drafts · ctrl-/ hide preview
 me="$0"; [ -L "$me" ] && me="$(readlink "$me")"   # run through a symlink in PATH: find the real directory
@@ -18,6 +18,7 @@ case "${1:-}" in
   submit) shift; exec "$DIR/submit-draft" "$@";;
   drafts) shift; exec "$DIR/list-drafts" "$@";;
   prs)    shift; exec "$DIR/list-prs" "$@";;
+  clear)  shift; exec "$DIR/clear" "$@";;
   inbox)  shift; exec "$DIR/rvw-inbox" "$@";;
   schedule) shift; exec "$DIR/schedule" "$@";;
   help|-h|--help) cat <<'USAGE'
@@ -28,6 +29,7 @@ rvw submit <pr> <action>      submit or discard your pending draft
 rvw drafts                    list your pending drafts
 rvw posted                    what was posted
 rvw prs                       the PR queue
+rvw clear [-n] [pr...]        delete the local data of merged PRs (-n: only list them)
 rvw inbox                     review the whole queue (every repo in repos/ unless REPO_CFG is set)
 rvw usage                     token use per review
 rvw schedule on|off|pause|resume|status   timers for the inbox (rvw schedule on --repo A --every 10)
@@ -300,22 +302,23 @@ sched_rows() {   # the Schedule tab: <name>\t<coloured row>\t<raw>; the older in
     m = $3; t = (m >= 60 && m % 60 == 0) ? (m / 60) "h" : m "m"
     sc = ($2 == "active") ? "\033[32m" : "\033[33m"; ic = ($2 == "active") ? "●" : "‖"
     mc = ($4 == "auto" || $4 == "approve") ? "\033[31m" : ""
-    printf "%s\t  %-12.12s %s%s\033[0m %-7s %-5s %s%-15s\033[0m %-3s %-3s %s\t%s\n", nm, label, sc, ic, $2, t, mc, $4, $5, $6, $7, $0 }' "$SCHED"
+    printf "%s\t  %-12.12s %s%s\033[0m %-7s %-5s %-5s %s%-15s\033[0m %-3s %-3s %s\t%s\n", nm, label, sc, ic, $2, t, $8, mc, $4, $5, $6, $7, $0 }' "$SCHED"
 }
 sched_preview() {   # <name>: what one timer runs, what is wrong with the set of timers, and the end of the log
-  local n=${1:-} row nm st mn md mx pl ex
+  local n=${1:-} row nm st mn md mx pl ex nx
   if [ -z "$n" ]; then
     printf '\n  No timers yet.\n\n  n creates one. From a terminal:\n    rvw schedule on --repo NAME --every 10\n    rvw schedule on --all --except NAME --every 60\n\n  Press 1 to go back to the queue.\n'; return
   fi
   row="$(awk -F'\t' -v n="$n" '(($1 == "-") ? ".legacy" : $1) == n' "$SCHED")"
   [ -n "$row" ] || { printf '\n  This timer is gone. R reloads the list.\n'; return; }
-  IFS=$'\t' read -r nm st mn md mx pl ex <<<"$row"
+  IFS=$'\t' read -r nm st mn md mx pl ex nx <<<"$row"
   if [ "$nm" = - ]; then
     printf '\033[1mOlder install\033[0m   %s\n\n  A timer from an earlier version: it runs every repo.\n  Creating any timer here (n) replaces it.\n' "$st"; return
   fi
   printf '\033[1mTimer %s\033[0m   %s\n\n' "$nm" "$st"
   if [ "$nm" = all ]; then printf '  Runs every repo in repos/ except: %s\n' "$ex"; else printf '  Runs repos/%s.env\n' "$nm"; fi
   printf '  Every %s min, posts as %s, up to %s PRs per repo per run, %s at the same time.\n' "$mn" "$md" "$mx" "$pl"
+  [ "${nx:--}" = - ] || printf '  Next run about %s.\n' "$nx"
   case "$md" in auto|approve) printf '\033[31m  Posts go out in your name with nobody reading them first.\033[0m\n' ;; esac
   [ "$st" != paused ] || printf '\033[33m  Paused: it does not run until you resume it.\033[0m\n'
   "$DIR/schedule" status 2>/dev/null | grep '^warning' | sed $'s/^warning: /\033[33m  ⚠ /; s/$/\033[0m/'
@@ -337,7 +340,7 @@ sched_apply() {   # S_NAME S_EVERY S_MODE S_MAX S_EXCEPT (from the form): instal
 $warns}" >"$JOBS/modal"; "$self" --modal
   refresh_sched
 }
-keys="r,d,i,x,v,o,l,p,h,R,q,/,J,K,1,2,3,4,s,n"   # command-mode keys; unbound while the search box is open so they can be typed
+keys="r,d,i,c,x,v,o,l,p,h,R,q,/,J,K,1,2,3,4,s,n"   # command-mode keys; unbound while the search box is open so they can be typed
 curview() { if [ -f "$JOBS/view-drafts" ]; then echo drafts; elif [ -f "$JOBS/view-history" ]; then echo history; elif [ -f "$JOBS/view-schedule" ]; then echo schedule; else echo queue; fi; }
 setview() { rm -f "$JOBS/view-drafts" "$JOBS/view-history" "$JOBS/view-schedule"; case "$1" in drafts) touch "$JOBS/view-drafts" ;; history) touch "$JOBS/view-history" ;; schedule) touch "$JOBS/view-schedule" ;; esac; }
 tabs() {   # the list title: a tab bar. The active tab is a coloured pill (cyan Queue, yellow Drafts, light grey History) with black text, the others are dim;
@@ -361,7 +364,7 @@ list_header() {   # the two fixed rows above every view (fzf --header-lines=2): 
 render() {   # the cached queue; the PR whose review or post is running gets a yellow ⟳, the others stay aligned
   if [ -f "$JOBS/view-history" ]; then list_header "  PR       AUTHOR             REVIEW"; history_rows; return; fi                 # h toggles the posting-history view
   if [ -f "$JOBS/view-drafts" ]; then list_header "  PR       DRAFT"; cat "$DRAFTS" 2>/dev/null; return; fi   # p toggles the pending-drafts view
-  if [ -f "$JOBS/view-schedule" ]; then list_header "$(printf '  %-12s   %-7s %-5s %-15s %-3s %-3s %s' NAME STATE EVERY MODE MAX PAR EXCEPT)"; sched_rows; return; fi   # s toggles the timers view
+  if [ -f "$JOBS/view-schedule" ]; then list_header "$(printf '  %-12s   %-7s %-5s %-5s %-15s %-3s %-3s %s' NAME STATE EVERY NEXT MODE MAX PAR EXCEPT)"; sched_rows; return; fi   # s toggles the timers view
   list_header "  PR      STATUS   OPENED            AUTHOR            TITLE"   # widths follow the row format in --list
   # a post (also one made by a running inbox) records "PR handled at this commit" in $STATE: drop those rows now, instead of waiting for
   # the next reload from GitHub; the same rule list-prs applies
@@ -399,7 +402,8 @@ ticker() {   # background: keeps the border label current and re-evaluates the p
         case "$tok" in p*) continue ;; esac
         key=${tok%%|*}; st=${tok#*|}; kd=${st#*|}; st=${st%%|*}; d="$JOBS/j/$key"
         # a finished post or inbox changes the queue (post marks the PR as handled): reload it, the cursor stays on its PR
-        case "$kd" in post*|submit*|inbox) rl=--reload ;; esac
+        # a finished review too: it reviewed the PR's head as it is now, which can be newer than the cached row, and the green ● needs the same sha
+        case "$kd" in review|post*|submit*|inbox) rl=--reload ;; esac
         # a job seen running that has just failed (not done, not cancelled): show why, once per job
         if [ -f "$d/exit" ]; then
           case "$(cat "$d/exit")" in 0|cancelled) ;; *) [ "$(cat "$d/failure-shown" 2>/dev/null)" = "$st" ] || fails="$fails $key" ;; esac
@@ -846,6 +850,7 @@ Posting it again would add a duplicate.
       i) if jrun "$INB"; then busy "$INB"; fi
          [ "$(nrun)" -lt "${MAX_PARALLEL:-1}" ] || busycap
          echo "execute($self --confirm inbox)+transform($self --focus $pr)" ;;
+      c) echo "execute($self --confirm clear)+transform($self --focus $pr)" ;;
       1) goto queue ;;
       2) goto drafts ;;
       3) goto history ;;
@@ -914,6 +919,13 @@ $(tail -n 6 "$d/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
     case "${2:-}" in
       inbox) inbox_form || exit 0
              "$self" --do inbox - "$MODE" "$NUM" "$PAR" ;;
+      clear) c="$(printf 'No, go back\nYes, clear them\n' |
+                  fzf --no-height --no-input --disabled --layout=reverse --style=full:rounded --no-info \
+                      --border-label=" clear " --list-label=" confirm " --header "Delete the local data of every merged PR?"$'\n'"Results, state and job logs only: GitHub and the posting history are not touched." \
+                      --preview "$CMD/clear -n 2>&1" --preview-window 'right,60%,wrap,<48(down,50%,wrap)' --preview-label=" merged PRs " \
+                      --bind 'j:down,k:up,q:abort,J:preview-half-page-down,K:preview-half-page-up')" || exit 0
+             [ "${c%%,*}" = Yes ] || exit 0
+             "$self" --do clear ;;
       *) exit 64 ;;
     esac
     exit ;;
@@ -1076,6 +1088,10 @@ $warns}" >"$JOBS/modal"; "$self" --modal
           grep -v "^$pr	" "$DRAFTS" >"$DRAFTS.tmp"; mv "$DRAFTS.tmp" "$DRAFTS"; wc -l <"$DRAFTS" | tr -d ' ' >"$JOBS/drafts-count"
         fi
         printf '%s\n%s\n' "$lvl" "$(printf '%s' "$out" | tail -n 6 | cut -c1-150)" >"$JOBS/modal"; "$self" --modal; exit ;;
+      clear)   # --do clear: short, so it does not need the job slot; the outcome is shown in a box
+        printf '\033[2mclearing merged PRs…\033[0m\n'
+        out="$("$CMD/clear" 2>&1)" && lvl=Info || lvl=Error
+        printf '%s\n%s\n' "$lvl" "$(printf '%s' "$out" | tail -n 8 | cut -c1-150)" >"$JOBS/modal"; "$self" --modal; exit ;;
       review) job_start review "$pr" env VERBOSE=1 "$CMD/review" "$pr" ;;
       draft)  job_start "post draft" "$pr" "$CMD/post" -e draft "$pr" ;;
       plain)  job_start "post plain" "$pr" "$CMD/post" -e plain "$pr" ;;
@@ -1151,6 +1167,7 @@ fzf --no-height --ansi --no-sort --no-input --disabled --layout=reverse --style=
     --bind "d:transform($self --key d {1})" \
     --bind "x:transform($self --key x {1})" \
     --bind "i:transform($self --key i {1})" \
+    --bind "c:transform($self --key c {1})" \
     --bind "p:transform($self --key p {1})" \
     --bind "1:transform($self --key 1 {1})" \
     --bind "2:transform($self --key 2 {1})" \

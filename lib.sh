@@ -1,6 +1,7 @@
 # Shared configuration, sourced by the other scripts. Needs REPO_CFG (a file name in repos/, without .env).
 set -eu
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+while IFS='=' read -r k v; do case "$k" in ''|\#*|*[!A-Za-z0-9_]*) ;; *) [ -n "${!k+x}" ] || export "$k=$v" ;; esac; done <"$(dirname "${BASH_SOURCE[0]}")/.env" 2>/dev/null || true   # git-ignored KEY=value lines (API keys for CLAUDE_BIN, which timers do not inherit); the environment wins
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_CFG="${REPO_CFG:?set REPO_CFG, e.g. REPO_CFG=myrepo}"

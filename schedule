@@ -27,7 +27,11 @@ usage() { die "usage: schedule on (--repo NAME | --all [--except A,B]) [--every 
 
 path_value() {
   local p="" t d
-  for t in gh jq git "${CLAUDE_BIN%% *}"; do
+  local bins="" f
+  for f in $([ "$name" = all ] && ls "$DIR"/repos/*.env || echo "$DIR/repos/$name.env"); do
+    bins="$bins $( unset CLAUDE_BIN; . "$f"; . "$DIR/config.env"; echo "${CLAUDE_BIN%% *}" )"   # each repo may use its own CLAUDE_BIN
+  done
+  for t in gh jq git $bins; do
     d="$(command -v "$t")" || { echo "not found in PATH: $t" >&2; return 1; }
     d="$(dirname "$d")"
     case ":$p:" in *":$d:"*) ;; *) p="$p:$d" ;; esac
@@ -67,6 +71,18 @@ timers() {
         "$(sed -n 's|.* SCHEDULE_EXCEPT=\([^ ]*\).*|\1|p' <<<"$l")" "$st" "$(sed -n 's|.* MAX_PARALLEL=\([^ ]*\).*|\1|p' <<<"$l")"
     done
   fi
+}
+
+# when a timer fires next, HH:MM ("-" = paused or unknown). macOS: the last tick (written by rvw-inbox) + the interval, since StartInterval counts from the
+# previous fire, not from the clock; no tick yet = when the timer was installed. Linux: cron fires on the clock, so the next multiple of the interval.
+nextrun() {   # <name> <minutes> <state>
+  local t now; now="$(date +%s)"
+  [ "$3" = active ] && [ "${2:-0}" -gt 0 ] || { echo -; return; }
+  if [ "$mac" = 1 ]; then
+    t="$(cat "$DIR/data/.tick-${1/#-/}" 2>/dev/null)" || t="$(stat -f %m "$(agent_file "${1/#-/}")" 2>/dev/null)" || { echo -; return; }
+    t=$((t + $2 * 60)); [ "$t" -gt "$now" ] || t=$((t + ((now - t) / ($2 * 60) + 1) * $2 * 60))   # the ticks since then: roll forward by whole intervals
+  else t=$(( (now / ($2 * 60) + 1) * $2 * 60 )); fi
+  date -r "$t" +%H:%M 2>/dev/null || date -d "@$t" +%H:%M
 }
 
 # `schedule run`: what the "all" timer starts. Every repo not in SCHEDULE_EXCEPT, each as its own rvw-inbox (own lock).
@@ -126,6 +142,8 @@ case "$cmd" in
   <key>ProgramArguments</key><array>$args</array>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>SCHEDULE_TICK</key><string>$name</string>
+    <key>VERBOSE</key><string>1</string>
     <key>PATH</key><string>$PATHV</string>
     <key>POST_EVENT</key><string>$mode</string>
     <key>MAX_PR</key><string>$max</string>
@@ -145,7 +163,7 @@ EOF
       if [ "$every" -lt 60 ]; then when="*/$every * * * *"; else when="0 */$((every / 60)) * * *"; fi
       if [ "$name" = all ]; then run="SCHEDULE_EXCEPT=$except '$DIR/schedule' run"; else run="REPO_CFG=$name '$DIR/rvw-inbox'"; fi
       { crontab -l 2>/dev/null | grep -v -E "$TAG(:$name)?\$" || true
-        echo "$when PATH='$PATHV' POST_EVENT=$mode MAX_PR=$max MAX_PARALLEL=$par $run >>'$LOG' 2>&1 $TAG:$name"
+        echo "$when PATH='$PATHV' SCHEDULE_TICK=$name VERBOSE=1 POST_EVENT=$mode MAX_PR=$max MAX_PARALLEL=$par $run >>'$LOG' 2>&1 $TAG:$name"
       } | crontab -
     fi
     echo "scheduled $name: every $every min, $mode, up to $max PRs per repo per run, $par at the same time${except:+, without $except}. Log: $LOG" ;;
@@ -171,13 +189,15 @@ EOF
         { print }' | crontab -
     fi
     echo "$cmd: $name" ;;
-  list) timers | tr '|' '\t' | awk -F'\t' -v OFS='\t' '{print $1, $6, $2, $3, $4, ($7 == "" ? "-" : $7), ($5 == "" ? "-" : $5)}' ;;   # name state minutes mode max parallel except
+  list) timers | while IFS='|' read -r n m e x ex st pl; do   # name state minutes mode max parallel except next
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$st" "$m" "$e" "$x" "${pl:--}" "${ex:--}" "$(nextrun "$n" "$m" "$st")"
+    done ;;
   status)
     t="$(timers)"
     [ -n "$t" ] || { echo "not scheduled"; exit 0; }
-    printf '%-14s %-8s %-6s %-16s %-4s %-4s %s\n' NAME STATE EVERY MODE MAX PAR EXCEPT
+    printf '%-14s %-8s %-6s %-6s %-16s %-4s %-4s %s\n' NAME STATE EVERY NEXT MODE MAX PAR EXCEPT
     while IFS='|' read -r n m e x ex st pl; do
-      printf '%-14s %-8s %-6s %-16s %-4s %-4s %s\n' "$n" "$st" "${m}m" "$e" "$x" "${pl:--}" "${ex:--}"
+      printf '%-14s %-8s %-6s %-6s %-16s %-4s %-4s %s\n' "$n" "$st" "${m}m" "$(nextrun "$n" "$m" "$st")" "$e" "$x" "${pl:--}" "${ex:--}"
       [ "$n" != - ] || echo "  (older install: runs every repo; replace it with: schedule on --all ...)"
     done <<<"$t"
     # a repo left out of "all" that nothing runs: no timer of its own, or that timer is paused

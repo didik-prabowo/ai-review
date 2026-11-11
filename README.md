@@ -52,7 +52,7 @@ The main scripts (`list-prs`, `review`, `post`, `fetch-context`) need `REPO_CFG`
 ## One command: `rvw`
 
 `rvw` opens the TUI; with a command it runs the matching tool: `rvw review <pr>`, `rvw post -e draft <pr>`,
-`rvw submit <pr> approve`, `rvw drafts`, `rvw posted`, `rvw prs`, `rvw inbox`, `rvw schedule` and `rvw usage` (`rvw help` lists them).
+`rvw submit <pr> approve`, `rvw drafts`, `rvw posted`, `rvw prs`, `rvw clear`, `rvw inbox`, `rvw schedule` and `rvw usage` (`rvw help` lists them).
 The examples in this README use that form. With a single file in `repos/` the repo is picked for you; otherwise set
 `REPO_CFG`. To call it from any folder, link it once: `ln -s "$PWD/rvw" ~/.local/bin/rvw` (without the link, run
 `./rvw <command>` from this folder). The scripts behind the commands (`review`, `post`, `usage`, ...) can also be run directly.
@@ -318,6 +318,7 @@ the queue in the background (a few seconds). Keys, in command mode:
 | `tab` / `shift-tab` | Next / previous tab |
 | `←` / `→` | Previous / next tab (while the search box is open they move the text cursor instead) |
 | `esc` | Back to the Queue tab (when the search box is open, the first `esc` only closes it) |
+| `c` | Delete the local data (results, state, job logs) of merged PRs, after a yes/no box whose preview lists them (`rvw clear`). The posting history stays |
 | `p` | Jump to Drafts: PRs where you drafted a review that still waits for Submit (pressed again, back to the Queue) |
 | `s` | Jump to Schedule, the list of timers (pressed again, back to the Queue) |
 | `n` | New timer: opens the form on the Schedule tab (see below) |
@@ -515,6 +516,7 @@ files), then run `REPO_CFG=<name> rvw review <pr>` once before including it in `
 | `auto` posted a comment, not an approve | See the reason printed on stderr: verdict not ✅, new commit, conflict, or CI not green |
 | `syntax error near unexpected token` at the end of a review | A script was edited while it was running (bash reads a script as it executes). Do not edit the scripts during a run. The AI result written before the error is still valid; check it with `jq -e . data/out/<repo>/<pr>/<sha8>.json` |
 | `skipped: failed 2 times at this commit` | `rm data/state/<repo>/<pr>.fails` to force, or wait for a new commit |
+| `the PR head is X, ... not posted` (exit 76) | `post`, `submit-draft` and `review <pr> <sha>` refuse a commit that is no longer the PR head (`post -n` only warns). Review again; `rvw-inbox` skips such a PR without counting a failure |
 | `another review of this PR is running, skipping` (exit 75) | The same PR is being reviewed by the TUI, `rvw-inbox` or a manual run (they share one worktree). `rvw-inbox` skips such a PR without counting a failure. A lock left by a crash is taken over after `TIMEOUT` + 15 min, or `rmdir data/locks/<repo>-<pr>` |
 | `another run is already in progress, skipping` | If you are sure none is: `rmdir data/.lock` (or `data/.lock-<repo>` for a timer of one repo) |
 | A timer does not run, or `data/schedule.log` shows `HTTP 401` or `command not found` | `rvw schedule status` shows what is installed. `401`: the job cannot read your `gh` token (cron on macOS cannot read the keychain; use the LaunchAgent that `rvw schedule on` installs). `command not found`: the tool is not in the timer's `PATH`, run `rvw schedule on` again from a shell where `gh`, `jq`, `git` and `claude` work |
@@ -541,6 +543,7 @@ fetch-context      old threads, comments, and the diff since your last review (f
 post               send the result to GitHub (see Post modes)
 diff-lines         helper: which lines of a PR diff can take inline comments
 clean-report       helper: drops empty report sections (header included) before posting
+clear              deletes the local data of merged PRs (`rvw clear -n` lists them first); posted.jsonl stays
 rvw                one command for everything: no argument opens the fzf TUI (background jobs, action screen, inbox form, drafts menu), `rvw usage|post|review|...` runs the tools
 schedule          `rvw schedule`: timers for rvw-inbox (LaunchAgent on macOS, crontab on Linux)
 submit-draft       submit or discard my pending draft of a PR with a chosen event (used by the TUI, also on its own)
