@@ -7,12 +7,17 @@
 pr=${1:?pr} sha=${2:-} base=${3:-}
 [ -n "$sha" ] || sha="$(gh pr view "$pr" --repo "$REPO" --json headRefOid -q .headRefOid </dev/null)"
 if [ "${#sha}" -lt 40 ]; then sha="$(gh api "repos/$REPO/commits/$sha" -q .sha </dev/null)"; fi
+if [ -n "${2:-}" ]; then   # a commit was asked for: refuse when the PR has moved on (exit 76 = stale, not a failure)
+  live="$(gh pr view "$pr" --repo "$REPO" --json headRefOid -q .headRefOid </dev/null)" || { echo "#$pr: cannot read the PR head, not reviewing" >&2; exit 1; }
+  [ "$live" = "$sha" ] || { echo "#$pr: the PR head is ${live:0:8}, not ${sha:0:8}: not reviewing an old commit" >&2; exit 76; }
+fi
 if [ -z "$base" ]; then base="$(prbase "$pr")"; [ "$base" != "$sha" ] || base=-; fi   # already handled at this head: full review
 # One review per PR at a time: the TUI, rvw-inbox and manual runs share the worktree. Exit 75 = busy (not a failure).
 LOCKD="$BASE_DIR/locks/$REPO_CFG-$pr"; mkdir -p "$BASE_DIR/locks"
-if [ -d "$LOCKD" ] && [ -n "$(find "$LOCKD" -maxdepth 0 -mmin +$((TIMEOUT / 60 + 15)))" ]; then rmdir "$LOCKD"; fi   # left by a crashed run
+if [ -d "$LOCKD" ] && { [ -n "$(find "$LOCKD" -maxdepth 0 -mmin +$((TIMEOUT / 60 + 15)))" ] || { [ -s "$LOCKD/pid" ] && ! kill -0 "$(cat "$LOCKD/pid")" 2>/dev/null; }; }; then rm -rf "$LOCKD"; fi   # left by a crashed or killed run (old, or its pid is gone)
 mkdir "$LOCKD" 2>/dev/null || { echo "#$pr: another review of this PR is running, skipping" >&2; exit 75; }
-trap 'rmdir "$LOCKD" 2>/dev/null' EXIT
+echo $$ >"$LOCKD/pid"
+trap 'rm -rf "$LOCKD"' EXIT
 echo "#$pr commit ${sha:0:8}: $([ "$base" = - ] && echo NEW || echo "UPDATED since ${base:0:8}")"
 pfx="$(pfx "$pr" "$sha")"; res="$pfx.json"; rm -f "$res"; date +%s >"$pfx.started"   # when this review began: the TUI shows it for a PR inside an inbox run
 
@@ -58,7 +63,7 @@ wt="$BASE_DIR/wt/$REPO_CFG-$pr"
 git -C "$TARGET" worktree remove --force "$wt" 2>/dev/null || true
 git -C "$TARGET" fetch -q origin "pull/$pr/head"
 git -C "$TARGET" worktree add -q --detach "$wt" "$sha"
-trap 'git -C "$TARGET" worktree remove --force "$wt" >/dev/null 2>&1; rmdir "$LOCKD" 2>/dev/null' EXIT
+trap 'git -C "$TARGET" worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$LOCKD"' EXIT
 # git-ignored local files (local skills/rules) are not part of the checkout: copy those listed in LOCAL_INCLUDE
 root="$(git -C "$TARGET" rev-parse --show-toplevel)"
 for f in $LOCAL_INCLUDE; do

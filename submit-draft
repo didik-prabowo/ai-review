@@ -11,6 +11,15 @@ case "$act" in auto|comment|approve|request-changes|discard) ;; *) echo "unknown
 rv="$(gh api --paginate "repos/$REPO/pulls/$pr/reviews" </dev/null | jq -s --arg me "$ME" 'add | map(select(.user.login == $me and .state == "PENDING")) | last // empty')"
 [ -n "$rv" ] || { echo "#$pr: you have no pending draft on this PR" >&2; exit 1; }
 id="$(jq -r .id <<<"$rv")"; sha="$(jq -r .commit_id <<<"$rv")"
+# a submit needs the draft to be for the commit the PR is at now (exit 76 = stale; discard is always allowed); a dry run only warns
+if [ "$act" != discard ]; then
+  live="$(gh pr view "$pr" --repo "$REPO" --json headRefOid -q .headRefOid </dev/null)" || live=""
+  if [ "$live" != "$sha" ]; then
+    if [ -z "$live" ]; then msg="#$pr: cannot read the PR head to check that the draft (${sha:0:8}) is current"; rc=1
+    else msg="#$pr: the PR head is ${live:0:8}, the draft is for ${sha:0:8}: discard it and review again"; rc=76; fi
+    if [ "$dry" = 1 ]; then echo "warning: $msg" >&2; else echo "$msg, not submitted" >&2; exit $rc; fi
+  fi
+fi
 
 if [ "$act" = auto ]; then
   res="$(pfx "$pr" "$sha").json"

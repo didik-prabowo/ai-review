@@ -6,12 +6,13 @@
 # One step only: REPO_CFG=myrepo ./list-prs | ./review <pr> <sha> [base] | ./post <pr> <sha>
 # Data (results, logs, state) lives in ./data/. To re-review a PR: rm data/state/<repo>/<PR#>
 DIR="$(cd "$(dirname "$0")" && pwd)"
+[ -z "${SCHEDULE_TICK:-}" ] || { mkdir -p "$DIR/data"; date +%s >"$DIR/data/.tick-$SCHEDULE_TICK"; }   # a timer fired (even if the lock below skips this run): `schedule status` shows the next one
 
 if [ -z "${RVW_LOCKED:-}" ]; then   # one run at a time per repo (all repos at once without REPO_CFG); a lock older than 6 hours is a crash leftover (> MAX_PR x TIMEOUT = 200 minutes per repo)
   LOCK="$DIR/data/.lock${REPO_CFG:+-$REPO_CFG}"; mkdir -p "$DIR/data"
-  if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +360)" ]; then rmdir "$LOCK"; fi
+  if [ -d "$LOCK" ] && { [ -n "$(find "$LOCK" -maxdepth 0 -mmin +360)" ] || { [ -s "$LOCK/pid" ] && ! kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; }; }; then rm -rf "$LOCK"; fi   # also when its pid is gone (a crash, a power cut)
   mkdir "$LOCK" 2>/dev/null || { echo "another run is already in progress, skipping"; exit 0; }
-  trap 'rmdir "$LOCK"' EXIT; export RVW_LOCKED=1
+  echo $$ >"$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT; export RVW_LOCKED=1
 fi
 
 if [ -z "${REPO_CFG:-}" ]; then   # without REPO_CFG: run itself for every repo
@@ -21,6 +22,15 @@ fi
 
 export REPO_CFG
 . "$DIR/lib.sh"; export REPO ME
+# a run not started from the TUI (a timer, the shell) registers itself as the inbox job, so the TUI shows it running; the TUI's own job already has a live pid
+J="$BASE_DIR/jobs/$REPO_CFG/j/inbox"
+if ! { [ -f "$J/pid" ] && kill -0 "$(cat "$J/pid")" 2>/dev/null; }; then
+  mkdir -p "$J"; rm -f "$J/exit"; echo - >"$J/pr"; echo inbox >"$J/kind"; date +%s >"$J/start"; echo $$ >"$J/pid"
+  [ ! -s "$J/log" ] || cp "$J/log" "$J/log.prev"
+  exec > >(tee "$J/log") 2>&1
+  # a tick with nothing to review (plan (0)) must not wipe the log of the last real run: put that one back
+  trap 'rc=$?; sleep 1; if grep -aq "^plan (0)" "$J/log" 2>/dev/null && [ -s "$J/log.prev" ]; then cp "$J/log.prev" "$J/log"; fi; echo $rc >"$J/exit"; rm -f "$J/pid"; [ -z "${LOCK:-}" ] || rm -rf "$LOCK"' EXIT
+fi
 # keep the Mac awake while this run lives (INBOX_KEEP_AWAKE=false turns it off); caffeinate -w ends by itself when this process ends
 case "${INBOX_KEEP_AWAKE:-true}" in false|0|no|off) ;; *) command -v caffeinate >/dev/null && { caffeinate -i -w $$ >/dev/null 2>&1 & } ;; esac
 echo "== $REPO_CFG ($REPO) =="
@@ -35,12 +45,17 @@ one() {   # review + post one PR (runs in a background subshell); exit 0 = done 
   echo "#$pr $status @$author (opened ${opened/_/ }) — $title — review running…"
   for try in $(seq 1 "$MAX_TRIES"); do   # finish this PR first: repeat the review (with a pause) before moving on
     [ "$try" -gt 1 ] && { echo "#$pr retry ($try/$MAX_TRIES) in ${RETRY_WAIT}s…"; sleep "$RETRY_WAIT"; }
+    live="$(gh pr view "$pr" --repo "$REPO" --json headRefOid -q .headRefOid </dev/null 2>/dev/null)" || live=""   # the plan may be old: take the head as it is now
+    if [ -n "$live" ] && [ "$live" != "$sha" ]; then echo "#$pr: new commit since the plan, reviewing ${live:0:8}"; sha=$live; base=""; fi   # empty base: review works it out
     "$DIR/review" "$pr" "$sha" "$base" && rc=0 || rc=$?   # (set -e is on: capture the status instead of aborting)
     [ "$rc" -eq 0 ] && { ok=1; break; }
-    [ "$rc" -eq 75 ] && { busy=1; break; }   # being reviewed by another process: skip, no failure counted
+    [ "$rc" -eq 75 ] && { busy=1; break; }
+    [ "$rc" -eq 76 ] && { busy=1; break; }   # a new commit came in since the plan: the next run takes it, no failure counted   # being reviewed by another process: skip, no failure counted
   done
   if [ "$busy" = 1 ]; then echo "#$pr is being reviewed elsewhere, skipped"; echo "#$pr took $((SECONDS - t0))s"; return 0; fi
-  if [ "$ok" = 1 ] && "$DIR/post" -e "${POST_EVENT:-draft}" "$pr" "$sha"; then
+  [ "$ok" = 1 ] && { "$DIR/post" -e "${POST_EVENT:-draft}" "$pr" "$sha" && rc=0 || rc=$?; } || rc=1
+  if [ "$rc" -eq 76 ]; then echo "#$pr has a new commit, skipped"; echo "#$pr took $((SECONDS - t0))s"; return 0
+  elif [ "$rc" -eq 0 ]; then
     rm -f "$STATE/$pr.fails"; echo "#$pr took $((SECONDS - t0))s"
   else
     echo "#$pr skipped"; echo "#$pr took $((SECONDS - t0))s"; failbump "$pr" "$sha" 1; return 1

@@ -22,6 +22,13 @@ fi
 if [ "${#sha}" -lt 40 ]; then sha="$(gh api "repos/$REPO/commits/$sha" -q .sha </dev/null)"; fi
 res="$(pfx "$pr" "$sha").json"
 [ -f "$res" ] || { echo "#$pr: no review result file $res" >&2; exit 1; }
+# the result must be for the commit the PR is at now (exit 76 = stale, not a failure); a dry run only warns
+live="$(gh pr view "$pr" --repo "$REPO" --json headRefOid -q .headRefOid </dev/null)" || live=""
+if [ "$live" != "$sha" ]; then
+  if [ -z "$live" ]; then msg="#$pr: cannot read the PR head to check that ${sha:0:8} is current"; rc=1
+  else msg="#$pr: the PR head is ${live:0:8}, this result is for ${sha:0:8}: review again"; rc=76; fi
+  if [ "$dry" = 1 ]; then echo "warning: $msg" >&2; else echo "$msg, not posted" >&2; exit $rc; fi
+fi
 
 if [ "$event" = auto ]; then   # approve only if verdict ✅ AND PR still at this commit, mergeable, CI green; otherwise comment
   auto_event "$pr" "$sha" "$res"

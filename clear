@@ -1,0 +1,20 @@
+#!/bin/bash
+# Usage: REPO_CFG=myrepo ./clear [-n] [pr...]
+# Deletes the local data (state, results, job logs) of PRs that are merged; posted.jsonl stays. No PR given: every PR with local data.
+# -n only lists what would go. A PR with a running job is skipped.
+. "$(dirname "$0")/lib.sh"
+dry=0; if [ "${1:-}" = -n ]; then dry=1; shift; fi
+JOBS="$BASE_DIR/jobs/$REPO_CFG/j"
+prs=("$@")
+if [ ${#prs[@]} -eq 0 ]; then
+  prs=($({ ls "$STATE" "$OUT" "$JOBS" 2>/dev/null; } | sed 's/\..*//' | grep -E '^[0-9]+$' | sort -un))
+fi
+n=0
+for pr in ${prs[@]+"${prs[@]}"}; do
+  if [ -f "$JOBS/$pr/pid" ] && kill -0 "$(cat "$JOBS/$pr/pid")" 2>/dev/null; then echo "#$pr: job running, skipped"; continue; fi
+  m="$(gh api "repos/$REPO/pulls/$pr" -q .merged 2>/dev/null)" || { echo "#$pr: cannot read it from GitHub, skipped" >&2; continue; }
+  [ "$m" = true ] || continue
+  n=$((n + 1))
+  if [ $dry = 1 ]; then echo "#$pr: merged, would clear"; else rm -rf "$STATE/$pr" "$STATE/$pr".* "$OUT/$pr" "$JOBS/$pr"; echo "#$pr: merged, cleared"; fi
+done
+echo "$n merged PR(s)$([ $dry = 1 ] && echo ' (dry run)')"
