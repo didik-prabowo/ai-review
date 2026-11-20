@@ -241,12 +241,16 @@ joblog() {   # log of the job of PR $1, else of the running or last job, whateve
 }
 history_rows() {   # posts of this repo grouped per PR (newest PR first) in the same 4-field format as the queue (4th = sha of the post):
                    # a PR has a parent row ("N reviews", with the tokens of all its reviews) and one child row per review, newest first,
-                   # with the date and the tokens of that commit's review (from <sha8>.usage.json; blank when there is none).
+                   # with the date, the tokens and the run time of that commit's review (from <sha8>.usage.json; blank when there is none;
+                   # a review from before .usage.json had "secs" takes it from its .started file and the time the summary was written).
                    # A draft that was later submitted at the same commit is one review: "draft → approve", dated at the submit.
   [ -f "$OUT/posted.jsonl" ] || return 0
-  local U A; A="$(jq -R -s 'split("\n") | map(select(length > 0) | split("\t")) | map({(.[0]): .[1]}) | add // {}' "$OUT/authors.tsv" 2>/dev/null)"
+  local U A S f e; A="$(jq -R -s 'split("\n") | map(select(length > 0) | split("\t")) | map({(.[0]): .[1]}) | add // {}' "$OUT/authors.tsv" 2>/dev/null)"
   U="$(jq -n -c 'reduce inputs as $u ({}; .[(input_filename | capture("/(?<pr>[0-9]+)/(?<sha>[0-9a-f]+)\\.usage\\.json$") | .pr + "/" + .sha)] = $u)' "$OUT"/*/*.usage.json 2>/dev/null)"
-  jq -rs --argjson U "${U:-{\}}" --argjson A "${A:-{\}}" '
+  S="$(for f in "$OUT"/*/????????.started; do [ -f "$f" ] || continue; e="${f%.started}.usage.json"; [ -f "$e" ] || e="${f%.started}.json"; [ -f "$e" ] || continue
+         f2="${f#"$OUT"/}"; printf '%s\t%s\n' "${f2%.started}" $(( $(stat -f %m "$e") - $(cat "$f" 2>/dev/null || echo 0) )); done |
+       jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {(.[0]): (.[1] | tonumber)}) | add // {}' 2>/dev/null)"
+  jq -rs --argjson U "${U:-{\}}" --argjson A "${A:-{\}}" --argjson S "${S:-{\}}" '
     def col: if . == "approve" then "32" elif . == "draft" then "33" elif . == "comment" then "36" else "0" end;
     def merge: reduce (sort_by(.time)[]) as $e ([];
       if $e.event != "draft" and $e.event != "plain" then   # a plain comment never submits a draft
@@ -265,6 +269,12 @@ history_rows() {   # posts of this repo grouped per PR (newest PR first) in the 
     def tokw: 20;
     def tok($u): if $u == null then (" " * (tokw + 2)) else ("in \(h($u.in)) out \(h($u.out))") as $t | "\u001b[2m" + $t + "\u001b[0m" + (" " * (tokw + 2 - ($t | length))) end;
     def usage: $U["\(.pr)/\(.sha[:8])"];
+    def secs($k): ($U[$k].secs // $S[$k]) | if . != null and . >= 0 then . else null end;   # a negative one: .started was rewritten by a later run
+    def hms: if . >= 3600 then "\(. / 3600 | floor)h\(. % 3600 / 60 | floor | if . < 10 then "0" else "" end)\(. % 3600 / 60 | floor)m"
+             elif . >= 60 then "\(. / 60 | floor)m\(. % 60 | if . < 10 then "0" else "" end)\(. % 60)s" else "\(.)s" end;
+    def dur($s): if $s == null then (" " * 8) else ($s | hms) as $t | "\u001b[2m" + $t + "\u001b[0m" + (" " * (8 - ($t | length))) end;
+    def tdur: ([.[] | .sha[:8]] | unique) as $shas | (.[0].pr | tostring) as $pr | [$shas[] | secs("\($pr)/\(.)") | select(. != null)]
+      | if length == 0 then null else add end;
     def total: ([.[] | .sha[:8]] | unique) as $shas | (.[0].pr | tostring) as $pr
       | [$shas[] | $U["\($pr)/\(.)"] | select(. != null)] as $us
       | if ($us | length) == 0 then null else {in: ([$us[].in] | add), out: ([$us[].out] | add)} end;
@@ -272,9 +282,9 @@ history_rows() {   # posts of this repo grouped per PR (newest PR first) in the 
     | ([$g[][] | lab | length] | max + 1) as $w
     | $g[]
     | (.[0] as $a | ("\(length) review" + (if length == 1 then "" else "s" end)) as $r | (total) as $t
-       | tsv($a.pr; ($a | num) + ($a | who) + "\u001b[1m\($r)\u001b[0m" + (" " * ([5 + $w + 22 - 8 - 19 - ($r | length), 1] | max)) + (if $t and length > 1 then tok($t) else "" end); ""))
+       | tsv($a.pr; ($a | num) + ($a | who) + "\u001b[1m\($r)\u001b[0m" + (" " * ([5 + $w + 22 - 8 - 19 - ($r | length), 1] | max)) + (if length > 1 then (if $t then tok($t) else (" " * (tokw + 2)) end) + (tdur as $d | if $d then dur($d) else "" end) else "" end); ""))
       , (length as $n | to_entries[] | .key as $k | .value
-         | tsv(.pr; "  \u001b[2m" + (if $k == $n - 1 then "└─" else "├─" end) + "\u001b[0m " + ev($w) + detail + tok(usage) + when; .sha[:8]))' "$OUT/posted.jsonl"
+         | tsv(.pr; "  \u001b[2m" + (if $k == $n - 1 then "└─" else "├─" end) + "\u001b[0m " + ev($w) + detail + tok(usage) + dur(secs("\(.pr)/\(.sha[:8])")) + when; .sha[:8]))' "$OUT/posted.jsonl"
 }
 fill_authors() {   # PR -> author for the history tab (posted.jsonl has none): the missing ones in one GraphQL call, kept in $OUT/authors.tsv
   local f="$OUT/authors.tsv" prs q p; [ -f "$OUT/posted.jsonl" ] || return 0; touch "$f"

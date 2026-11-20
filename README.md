@@ -351,17 +351,18 @@ type, so the two always agree.
 Each PR has a parent row (`#2041  @author  4 reviews`) and one child row per post, newest first, with the date only on the child:
 
 ```
-#2041  @carol-dev          3 reviews                  in 2.2M out 447.9K
-  ├─ draft            4b1e90cd  0 findings  in 1.08M out 228.8K   03-12 17:27
-  ├─ draft → approve  91a3c07e  0 findings  in 611.9K out 120.4K  03-12 13:51
-  └─ comment          c02f7d15  2 findings  in 502.3K out 98.7K   03-12 09:10
+#2041  @carol-dev          3 reviews                  in 2.2M out 447.9K    31m12s
+  ├─ draft            4b1e90cd  0 findings  in 1.08M out 228.8K   14m05s  03-12 17:27
+  ├─ draft → approve  91a3c07e  0 findings  in 611.9K out 120.4K  9m40s   03-12 13:51
+  └─ comment          c02f7d15  2 findings  in 502.3K out 98.7K   7m27s   03-12 09:10
 #2017  @dave               1 review
-  └─ approve          e7a9b3f0  0 findings  in 355.1K out 60.3K   03-11 15:18
+  └─ approve          e7a9b3f0  0 findings  in 355.1K out 60.3K   5m03s   03-11 15:18
 ```
 
 Each child also shows the tokens that review used (`in 1.08M out 228.8K`, input and output of all sub-agents together, from the
-`<sha8>.usage.json` saved by `review`; blank when a review has none), and a PR with several reviews shows their total on the parent
-row. The author is the PR's author on GitHub: `posted.jsonl` does not store it, so opening the History tab (and `R` there) fetches the missing
+`<sha8>.usage.json` saved by `review`; blank when a review has none) and how long the review ran (`14m05s`, from its start to the
+saved result; a review from before this was recorded takes it from the times of its files, and stays blank when it has none), and a PR
+with several reviews shows both totals on the parent row. The author is the PR's author on GitHub: `posted.jsonl` does not store it, so opening the History tab (and `R` there) fetches the missing
 ones in one GraphQL call and keeps them in `data/out/<repo>/authors.tsv`; a PR that GitHub cannot find shows no author. `rvw usage` gives the full table. The event is colour-coded. A draft that you later submitted at the same commit is one review, shown as `draft → approve`
 (or `comment`, `request-changes`) and dated at the submit; a draft never submitted stays `draft`, and a plain comment never
 counts as submitting a draft. The count of the tab is still the number of posts, while the parent rows count reviews. The preview follows the row: on a child it shows the review report of **that commit** and marks the posts

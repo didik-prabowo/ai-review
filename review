@@ -116,6 +116,6 @@ The previous attempt ended right after loading a skill, with no result file. Aft
   run_ai
 fi
 
-"$DIR/usage" --one "$pfx.log" 2>/dev/null | jq -c --argjson cg "$cg" '. + {codegraph: ($cg == 1)}' >"$pfx.usage.json" 2>/dev/null   # token summary kept next to the result: the raw log is deleted after LOG_DAYS
+"$DIR/usage" --one "$pfx.log" 2>/dev/null | jq -c --argjson cg "$cg" --argjson secs $(( $(date +%s) - $(cat "$pfx.started") )) '. + {codegraph: ($cg == 1), secs: $secs}' >"$pfx.usage.json" 2>/dev/null   # token summary and run time (secs, from .started) kept next to the result: the raw log is deleted after LOG_DAYS
 [ -s "$pfx.usage.json" ] || rm -f "$pfx.usage.json"
 jq -e . "$res" >/dev/null || { echo "#$pr: no valid JSON result (it may also be a timeout after ${TIMEOUT}s), see $pfx.log" >&2; exit 1; }
