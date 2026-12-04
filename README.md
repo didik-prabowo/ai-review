@@ -319,6 +319,8 @@ the queue in the background (a few seconds). Keys, in command mode:
 | `tab` / `shift-tab` | Next / previous tab |
 | `←` / `→` | Previous / next tab (while the search box is open they move the text cursor instead) |
 | `esc` | Back to the Queue tab (when the search box is open, the first `esc` only closes it) |
+| `m` | Pick the model and the plugins of the next reviews **of the focused PR**, from `MODELS` (`default` = the all-PRs choice, else the config) and the plugins of `$CLAUDE_CONFIG_DIR/settings.json` (enter flips one on/off). Kept in `data/jobs/<repo>/pr/<pr>/` until you change it. Used by reviews started from `rvw` on that PR |
+| `M` | The same for every PR and for inbox runs started from this screen (`data/jobs/<repo>/model` and `plugins`); a PR's own choice wins, per plugin |
 | `c` | Delete the local data (results, state, job logs) of merged PRs, after a yes/no box whose preview lists them (`rvw clear`). The posting history stays |
 | `p` | Jump to Drafts: PRs where you drafted a review that still waits for Submit (pressed again, back to the Queue) |
 | `s` | Jump to Schedule, the list of timers (pressed again, back to the Queue) |
@@ -475,6 +477,10 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 |---|---|---|
 | `CLAUDE_BIN` | `claude` | AI CLI to run |
 | `TIMEOUT` | `3600` | Max seconds for one review before the AI is killed |
+| `MODELS` | empty | Models a review may use, space separated, named exactly as the gateway serves them (a gateway can namespace them, for example `vendor/model`). `rvw` offers them with `m` |
+| `MODEL` | empty | The model of the review, one of `MODELS`: it sets `ANTHROPIC_MODEL`, the small model and the four `ANTHROPIC_DEFAULT_*_MODEL` aliases, so subagents follow. Empty = what `CLAUDE_BIN` picks. A name not in `MODELS` is refused (exit 64). The wrapper must not hard-code those variables |
+| `PLUGINS_OFF` | empty | Plugins the review does not load, comma separated `name@marketplace` (`rvw`: `m` turns them off/on). Passed to the AI as `enabledPlugins: false` in `--settings`, so it wins over your own config. Empty = your config decides |
+| `PLUGINS_ON` | empty | Plugins the review loads although your config has them off, same form as `PLUGINS_OFF` (`rvw`: `m`). A plugin in both lists stays off |
 | `DONE_GRACE` | `120` | Seconds the AI may keep running after it wrote a valid result (for example a hung background agent), then it is stopped and the review goes on |
 | `MAX_TRIES` | `2` | Review attempts per PR before moving on to the next PR |
 | `RETRY_WAIT` | `60` | Seconds to wait between attempts |

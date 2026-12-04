@@ -18,6 +18,12 @@ if [ -d "$LOCKD" ] && { [ -n "$(find "$LOCKD" -maxdepth 0 -mmin +$((TIMEOUT / 60
 mkdir "$LOCKD" 2>/dev/null || { echo "#$pr: another review of this PR is running, skipping" >&2; exit 75; }
 echo $$ >"$LOCKD/pid"
 trap 'rm -rf "$LOCKD"' EXIT
+if [ -n "${MODEL:-}" ]; then   # every alias (opus, sonnet, haiku, fable) and the small model resolve to it, so the subagents follow too
+  case " $MODELS " in *" $MODEL "*) ;; *) echo "#$pr: MODEL '$MODEL' is not in MODELS ($MODELS)" >&2; exit 64 ;; esac
+  export ANTHROPIC_MODEL=$MODEL ANTHROPIC_SMALL_FAST_MODEL=$MODEL
+  export ANTHROPIC_DEFAULT_OPUS_MODEL=$MODEL ANTHROPIC_DEFAULT_SONNET_MODEL=$MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL=$MODEL ANTHROPIC_DEFAULT_FABLE_MODEL=$MODEL
+  echo "#$pr: model $MODEL"
+fi
 echo "#$pr commit ${sha:0:8}: $([ "$base" = - ] && echo NEW || echo "UPDATED since ${base:0:8}")"
 pfx="$(pfx "$pr" "$sha")"; res="$pfx.json"; rm -f "$res"; date +%s >"$pfx.started"   # when this review began: the TUI shows it for a PR inside an inbox run
 
@@ -91,6 +97,10 @@ fi
 guard=(perl -e 'alarm shift; exec @ARGV' "$TIMEOUT")   # macOS has no `timeout`; alarm kills claude when time runs out
 # technical guard: a hook rejects `gh` commands that write to GitHub (allowedTools alone allows `gh api` with any method)
 settings='{"hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|NotebookEdit","hooks":[{"type":"command","command":"'"$DIR"'/guard-gh"}]}]}}'
+# plugins to leave out (PLUGINS_OFF) or to load (PLUGINS_ON) in this review, comma separated "name@marketplace": --settings outranks the user's enabledPlugins
+if [ -n "${PLUGINS_OFF:-}${PLUGINS_ON:-}" ]; then
+  settings="$(jq -c --arg off "${PLUGINS_OFF:-}" --arg on "${PLUGINS_ON:-}" '.enabledPlugins = ([($on | split(",") | map(select(. != "") | {(.): true})), ($off | split(",") | map(select(. != "") | {(.): false}))] | add | add)' <<<"$settings")"
+fi
 tools="Read,Grep,Glob,Write,Skill,Agent,Task,Bash(gh api:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(git show:*),Bash(git fetch:*)"
 # read-only git in the PR checkout, plain or as `git -C <checkout> ...` (the rule is a prefix match, so each spelling needs its own entry; a denied command costs a retry)
 for c in diff log ls-tree grep merge-tree rev-parse cat-file show fetch; do tools="$tools,Bash(git $c:*),Bash(git -C $wt $c:*),Bash(git -C $cwd $c:*)"; done

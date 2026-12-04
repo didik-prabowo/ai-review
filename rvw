@@ -57,6 +57,13 @@ latest() { ls -t "$OUT/$1"/????????.json 2>/dev/null | head -1; }
 # ---- background jobs: one dir per job in $JOBS/j/<pr> (the inbox run is j/inbox) with pid pr kind start log exit failure-shown; up to MAX_PARALLEL
 # run at once, a job on a PR blocks only that PR. Shared UI state stays in $JOBS: flash modal viewlog view-* drafts-count prmeta-*
 INB="$JOBS/j/inbox"; mkdir -p "$JOBS/j"
+modelenv() {   # [pr]: the model and the plugin overrides picked with m (for that PR, else for all PRs) for the next reviews (none = the config decides)
+  local pr=${1:-} m off on eff n st
+  m="$(cat "$JOBS/pr/$pr/model" 2>/dev/null)"; [ -n "$m" ] || m="$(cat "$JOBS/model" 2>/dev/null)"; [ -z "$m" ] || echo "MODEL=$m"
+  eff="$(cat "$JOBS/pr/$pr/plugins" 2>/dev/null; while read -r st n; do grep -qxE "(on|off) $n" "$JOBS/pr/$pr/plugins" 2>/dev/null || echo "$st $n"; done <"$JOBS/plugins" 2>/dev/null)"   # a PR's own choice wins per plugin
+  off="$(sed -n 's/^off //p' <<<"$eff" | paste -sd, -)"; [ -z "$off" ] || echo "PLUGINS_OFF=$off"
+  on="$(sed -n 's/^on //p' <<<"$eff" | paste -sd, -)"; [ -z "$on" ] || echo "PLUGINS_ON=$on"
+}
 jrun() { [ -f "$1/pid" ] && kill -0 "$(cat "$1/pid")" 2>/dev/null; }   # <job dir>: is the job alive
 jdirs() { ls -d "$JOBS"/j/*/ 2>/dev/null | sed 's:/$::'; }             # every job dir
 nrun() { local d n=0; for d in $(jdirs); do if jrun "$d"; then n=$((n + 1)); fi; done; echo "$n"; }
@@ -350,7 +357,7 @@ sched_apply() {   # S_NAME S_EVERY S_MODE S_MAX S_EXCEPT (from the form): instal
 $warns}" >"$JOBS/modal"; "$self" --modal
   refresh_sched
 }
-keys="r,d,i,c,x,v,o,l,p,h,R,q,/,J,K,1,2,3,4,s,n"   # command-mode keys; unbound while the search box is open so they can be typed
+keys="r,d,i,c,m,M,x,v,o,l,p,h,R,q,/,J,K,1,2,3,4,s,n"   # command-mode keys; unbound while the search box is open so they can be typed
 curview() { if [ -f "$JOBS/view-drafts" ]; then echo drafts; elif [ -f "$JOBS/view-history" ]; then echo history; elif [ -f "$JOBS/view-schedule" ]; then echo schedule; else echo queue; fi; }
 setview() { rm -f "$JOBS/view-drafts" "$JOBS/view-history" "$JOBS/view-schedule"; case "$1" in drafts) touch "$JOBS/view-drafts" ;; history) touch "$JOBS/view-history" ;; schedule) touch "$JOBS/view-schedule" ;; esac; }
 tabs() {   # the list title: a tab bar. The active tab is a coloured pill (cyan Queue, yellow Drafts, light grey History) with black text, the others are dim;
@@ -860,6 +867,8 @@ Posting it again would add a duplicate.
       i) if jrun "$INB"; then busy "$INB"; fi
          [ "$(nrun)" -lt "${MAX_PARALLEL:-1}" ] || busycap
          echo "execute($self --confirm inbox)+transform($self --focus $pr)" ;;
+      m) echo "execute($self --model-pick $pr)+transform($self --focus $pr)" ;;   # this PR; M = every PR
+      M) echo "execute($self --model-pick)+transform($self --focus $pr)" ;;
       c) echo "execute($self --confirm clear)+transform($self --focus $pr)" ;;
       1) goto queue ;;
       2) goto drafts ;;
@@ -917,6 +926,38 @@ Last lines of the log:
 $(tail -n 6 "$d/log" 2>/dev/null | cut -c1-90 | sed 's/^/  /')"
     c="$(box "✖ Error" red "$msg" "Show log" "Close")" || exit 0
     [ "${c%%,*}" != "Show log" ] || touch "$JOBS/viewlog"
+    exit ;;
+
+  --model-pick)   # m <pr>: choose the model and plugins of the next reviews of that PR; M (no pr): of every PR (and of inbox runs started here). Kept in $JOBS/pr/<pr>/ or $JOBS/
+    mp=${2:-}; D="$JOBS"; scope="every PR"
+    case "$mp" in ""|*[!0-9]*) mp="" ;; *) D="$JOBS/pr/$mp"; mkdir -p "$D"; scope="PR #$mp" ;; esac
+    cur="$(cat "$D/model" 2>/dev/null)"; [ -n "$cur" ] || cur="$(cat "$JOBS/model" 2>/dev/null)"; list="default"$'\t'"default (${MODEL:-set by the wrapper})"
+    for x in $MODELS; do list="$list"$'\n'"$x"$'\t'"$x"; done
+    c="$(fzf --no-height --no-preview --no-input --disabled --layout=reverse --style=full:rounded --no-info --delimiter=$'\t' --with-nth=2 \
+             --border-label=" model · $scope " --list-label=" next reviews of $scope " --header "Now: ${cur:-default}. Applies to the next reviews of $scope." \
+             --bind 'j:down,k:up,q:abort' <<<"$list")" || c=""
+    c="${c%%$'\t'*}"
+    if [ "$c" = default ]; then rm -f "$D/model"; flash "model: default"
+    elif [ -n "$c" ]; then echo "$c" >"$D/model"; flash "model: $c"; fi
+    # then the plugins of the config the review runs with (CLAUDE_CONFIG_DIR), all of them: enter flips one on/off for the next reviews, esc/q ends. $JOBS/plugins keeps what was flipped here ("on name" / "off name"), always explicit
+    plugs="$(jq -r '.enabledPlugins // {} | to_entries[] | "\(.key)\t\(.value)"' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" 2>/dev/null)"
+    while [ -n "$plugs" ]; do
+      list="$(while IFS=$'\t' read -r x b; do
+        o="$(sed -nE "s/^(on|off) $x\$/\1/p" "$D/plugins" 2>/dev/null)"; [ -n "$o" ] || o="$(sed -nE "s/^(on|off) $x\$/\1/p" "$JOBS/plugins" 2>/dev/null)"; [ "$b" = true ] && base=on || base=off
+        if [ "${o:-$base}" = on ]; then e="✓ on  "; else e="✗ off "; fi
+        printf '%s\t%s\n' "$x" "$e $x$([ -z "$o" ] || echo "   (set here, listed config: $base)")"
+      done <<<"$plugs")"
+      c="$(fzf --no-height --no-preview --no-input --disabled --layout=reverse --style=full:rounded --no-info --delimiter=$'\t' --with-nth=2 \
+               --border-label=" plugins · $scope " --list-label=" next reviews of $scope " --header "enter: flip on/off. esc: done. Applies to the next reviews; (set here) is kept for the next reviews and wins over the config." \
+               --bind 'j:down,k:up,q:abort' <<<"$list")" || break
+      c="${c%%$'\t'*}"
+      b="$(grep -F "$c	" <<<"$plugs" | cut -f2)"; [ "$b" = true ] && base=on || base=off
+      o="$(sed -nE "s/^(on|off) $c\$/\1/p" "$D/plugins" 2>/dev/null)"; [ -n "$o" ] || o="$(sed -nE "s/^(on|off) $c\$/\1/p" "$JOBS/plugins" 2>/dev/null)"; cur="${o:-$base}"
+      grep -vE "^(on|off) $c\$" "$D/plugins" >"$D/plugins.tmp" 2>/dev/null || true; mv "$D/plugins.tmp" "$D/plugins"
+      if [ "$cur" = on ]; then new=off; else new=on; fi
+      echo "$new $c" >>"$D/plugins"   # always explicit: the config the review runs with can differ from the one listed here
+      [ -s "$D/plugins" ] || rm -f "$D/plugins"
+    done
     exit ;;
 
   --modal)   # message box: first line of $JOBS/modal is the level (Info, Warning, Error), the rest is the message
@@ -1102,12 +1143,12 @@ $warns}" >"$JOBS/modal"; "$self" --modal
         printf '\033[2mclearing merged PRs…\033[0m\n'
         out="$("$CMD/clear" 2>&1)" && lvl=Info || lvl=Error
         printf '%s\n%s\n' "$lvl" "$(printf '%s' "$out" | tail -n 8 | cut -c1-150)" >"$JOBS/modal"; "$self" --modal; exit ;;
-      review) job_start review "$pr" env VERBOSE=1 "$CMD/review" "$pr" ;;
+      review) job_start review "$pr" env VERBOSE=1 $(modelenv "$pr") "$CMD/review" "$pr" ;;
       draft)  job_start "post draft" "$pr" "$CMD/post" -e draft "$pr" ;;
       plain)  job_start "post plain" "$pr" "$CMD/post" -e plain "$pr" ;;
       auto)   job_start "post auto" "$pr" "$CMD/post" -e auto "$pr" ;;
       submit) job_start "submit ${4:-}" "$pr" "$CMD/submit-draft" "$pr" "${4:-}" ;;   # --do submit <pr> <action>
-      inbox)  job_start inbox - env VERBOSE=1 POST_EVENT="${4:-${POST_EVENT:-draft}}" MAX_PR="${5:-$MAX_PR}" MAX_PARALLEL="${6:-${MAX_PARALLEL:-1}}" "$CMD/rvw-inbox" ;;   # --do inbox - <mode> <max> <parallel>, picked in --confirm
+      inbox)  job_start inbox - env VERBOSE=1 $(modelenv) POST_EVENT="${4:-${POST_EVENT:-draft}}" MAX_PR="${5:-$MAX_PR}" MAX_PARALLEL="${6:-${MAX_PARALLEL:-1}}" "$CMD/rvw-inbox" ;;   # --do inbox - <mode> <max> <parallel>, picked in --confirm
       viewlog-on|live) touch "$JOBS/viewlog" ;;
       viewlog) if [ -f "$JOBS/viewlog" ]; then rm -f "$JOBS/viewlog"; else touch "$JOBS/viewlog"; fi ;;
       open)   case "$pr" in ""|*[!0-9]*) ;; *) gh pr view "$pr" --repo "$REPO" --web ;; esac ;;   # the only GitHub-specific line here
@@ -1178,6 +1219,8 @@ fzf --no-height --ansi --no-sort --no-input --disabled --layout=reverse --style=
     --bind "x:transform($self --key x {1})" \
     --bind "i:transform($self --key i {1})" \
     --bind "c:transform($self --key c {1})" \
+    --bind "m:transform($self --key m {1})" \
+    --bind "M:transform($self --key M {1})" \
     --bind "p:transform($self --key p {1})" \
     --bind "1:transform($self --key 1 {1})" \
     --bind "2:transform($self --key 2 {1})" \
