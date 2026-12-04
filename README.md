@@ -475,6 +475,7 @@ Precedence: **environment at run time** > `repos/<name>.env` > `config.env`. Exa
 |---|---|---|
 | `CLAUDE_BIN` | `claude` | AI CLI to run |
 | `TIMEOUT` | `3600` | Max seconds for one review before the AI is killed |
+| `DONE_GRACE` | `120` | Seconds the AI may keep running after it wrote a valid result (for example a hung background agent), then it is stopped and the review goes on |
 | `MAX_TRIES` | `2` | Review attempts per PR before moving on to the next PR |
 | `RETRY_WAIT` | `60` | Seconds to wait between attempts |
 | `MAX_FAILS` | `2` | A PR that fails this many times at the same commit is skipped until a new commit |

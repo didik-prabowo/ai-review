@@ -109,13 +109,25 @@ run_ai() {
       >"$pfx.log" 2>&1 </dev/null
   fi
 }
-SECONDS=0; run_ai
+watch_done() {   # the result file is valid: a background agent can keep the AI alive until TIMEOUT, so stop it DONE_GRACE seconds later
+  local n=0
+  while sleep 5; do
+    if jq -e . "$res" >/dev/null 2>&1; then n=$((n + 5)); else n=0; fi
+    [ "$n" -ge "${DONE_GRACE:-120}" ] || continue
+    echo "#$pr: result written ${n}s ago and the AI is still running, stopping it" >&2
+    ps -axo pid=,ppid=,command= | awk -v root=$$ '{ par[$1] = $2; cmd[$1] = $0 }
+      END { for (p in par) { q = p; while (q > 1 && q != root) q = par[q]; if (q == root && cmd[p] ~ /[-]-allowedTools/) print p } }' | xargs kill -TERM 2>/dev/null
+    return 0
+  done
+}
+guarded_ai() { local w; watch_done & w=$!; run_ai || true; kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true; }   # the result file decides below, not the AI's exit status
+SECONDS=0; guarded_ai
 # the AI sometimes ends its turn with an empty result and no JSON (seen after a long think): once more, unless the time is already used up
 if ! jq -e . "$res" >/dev/null 2>&1 && [ "$SECONDS" -lt "$TIMEOUT" ]; then echo "#$pr: no result after ${SECONDS}s, trying once more" >&2
   p="$p
 
 The previous attempt ended right after loading a skill, with no result file. After a skill loads, carry out all of its steps now, and do not end your turn before $res exists."
-  run_ai
+  guarded_ai
 fi
 
 "$DIR/usage" --one "$pfx.log" 2>/dev/null | jq -c --argjson cg "$cg" --argjson secs $(( $(date +%s) - $(cat "$pfx.started") )) '. + {codegraph: ($cg == 1), secs: $secs}' >"$pfx.usage.json" 2>/dev/null   # token summary and run time (secs, from .started) kept next to the result: the raw log is deleted after LOG_DAYS
