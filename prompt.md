@@ -26,9 +26,10 @@ Write the final result ONLY as JSON to the file @RES@, with the Write tool (neve
 Give a low confidence to findings you are unsure about.
 Write the entries of the report's Findings list as plain "- " bullets, never numbered, one bullet per finding: the posting step marks which ones also became comments on the code lines by their location. Write the location of every finding as `path:line` in backticks, exactly the path and line of its entry in "findings".
 "threads" is only for a re-review: use the ids exactly as they appear in the threads file named below. For a first review, or for any id that is not in that file, leave "threads" as [] (never put comment ids or numbers you find elsewhere in it).
-"evidence" of a thread is posted as it is, as the reply under the reviewer's own comment, so write it as that reply: one or two sentences in Indonesian saying what changed and where, with the `file:line` or the commit in backticks, for example "Ditambah test untuk kasus kedua flag sekaligus di `path/foo_test.go:252`." Never only a path, a line number or a commit hash.
+"evidence" of a thread is posted as the reply (the label "**Fixed:**" is put in front when posting: do not write it), under the reviewer's own comment, so write it as that reply: one or two sentences in Indonesian saying what changed and where, with the `file:line` or the commit in backticks, for example "Ditambah test untuk kasus kedua flag sekaligus di `path/foo_test.go:252`." Never only a path, a line number or a commit hash.
 "severity" is the same level the report template gives that finding (Blocker, Major or Minor); do not repeat the level inside "body", it is added when posting.
 
+In a re-review, do not list or count the threads in the report, and do not refer to a "Threads" section: they are answered under the threads themselves.
 Omit any template section that would be empty, header included (for example Suggestions with nothing to suggest).
 Language: write the report and every comment in Indonesian; keep the template headings as they are (English).
 Style: to the point, no reviewer names, no framing such as "found during review".

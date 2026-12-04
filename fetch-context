@@ -1,6 +1,6 @@
 #!/bin/bash
 # fetch-context <pr> <sha> <base>
-# For re-reviews: my unresolved review threads + the diff of commits pushed since my review.
+# For re-reviews: my unresolved review threads + the diff of commits pushed since my review + the text of my last review/comment (.previous.md).
 . "$(dirname "$0")/lib.sh"
 pr=$1 sha=$2 base=$3
 pfx="$(pfx "$pr" "$sha")"
@@ -12,6 +12,12 @@ query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(nu
 jq --arg me "$ME" '[.data.repository.pullRequest.reviewThreads.nodes[]
   | select(.isResolved==false and .comments.nodes[0].author.login==$me)
   | {id,path,line,isOutdated,comment:.comments.nodes[0].body}]' >"$pfx.threads.json"
+
+# the text of my last submitted review or plain comment: the baseline for earlier points that have no thread (a finding that was not an inline comment);
+# the notes the posting step adds ("n temuan ... ditandai langsung", "Direview di commit", "💬 inline") are cut so the AI does not copy them
+{ gh api --paginate "repos/$REPO/pulls/$pr/reviews" </dev/null | jq -s --arg me "$ME" '(add // []) | map(select(.user.login == $me and .state != "PENDING" and ((.body // "") | length) > 0) | {t: .submitted_at, b: .body})'
+  gh api --paginate "repos/$REPO/issues/$pr/comments" </dev/null | jq -s --arg me "$ME" '(add // []) | map(select(.user.login == $me) | {t: .created_at, b: .body})'
+} | jq -rs 'add | sort_by(.t) | last | .b // empty' | sed -E '/^_[0-9]+ (dari [0-9]+ )?temuan di bawah ini juga ditandai/d; /^_Direview di commit /d; s/ 💬 inline$//' >"$pfx.previous.md" || : >"$pfx.previous.md"
 
 rm -f "$pfx.rebased"
 # The diff "since my review" can be far larger than the PR itself: the baseline is no longer an ancestor of head (rebase/force-push), or

@@ -235,8 +235,9 @@ is the first of these that exists:
 If your latest comment or review is already at the current head, `list-prs` skips the PR. Otherwise it comes back as
 `UPDATED` with the diff since the baseline. This also applies after you approved: a new commit brings the PR back and the
 AI reviews what changed since the commit you approved. There is no debounce, so every new commit triggers a review. For `UPDATED`, `fetch-context` saves your unresolved review threads, the diff,
-and all your plain comments on the PR (`<sha8>.threads.json`, `.delta.diff`, `.previous.md`), and the AI is asked to state
-for each earlier point whether it is now fixed or still open.
+and the text of your last review or plain comment (`<sha8>.threads.json`, `.delta.diff`, `.previous.md`). The AI judges each
+thread (`post` replies `**Fixed:** …` under the fixed ones). Every thread that is partial or open, and every earlier point without a thread that is still open, comes back as a
+`**Masih open:**` finding (`post` does not make a second inline comment of one that repeats an open thread); an open earlier Suggestion stays a suggestion; an earlier point without a thread that is fixed becomes a `**Fixed:**` bullet in Verified.
 
 The diff since the baseline can be far larger than the PR itself: after a rebase or force-push the old commit is no longer
 an ancestor of the head (or it is gone), and when the base branch is merged into the PR branch the comparison also contains

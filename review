@@ -49,12 +49,14 @@ if [ "$base" != - ]; then
 This is a re-review. The reviewer's unresolved threads are in $pfx.threads.json.
 The diff to review is in $pfx.delta.diff.
 For each thread fill \"threads\" with fixed (evidence is in the HEAD code), partial, or open.
-For \"findings\", $scope."
+For \"findings\", $scope.
+Besides that, write every thread you mark partial or open as a finding too (in \"findings\" and in the report's Findings list): its body starts with \"**Masih open:**\", its location is the thread's own path and line while the problem is still there (otherwise the line where it is now), and its confidence is at least 90."
   if [ -s "$pfx.previous.md" ]; then
     p="$p
 
-$pfx.previous.md holds the reviewer's earlier plain PR comments (a previous report or hand-written feedback), so there are no threads.
-For each point in it, check the HEAD code and state in the report whether it is fixed (with file:line evidence) or still open."
+$pfx.previous.md holds the text of the reviewer's last review or comment on this PR. Its points that are also in the threads file are handled through \"threads\".
+For each other point in its Findings list (a finding that was not an inline comment), check the HEAD code. If it is fixed, write one bullet for it in the report's Verified section that starts with \"**Fixed:**\" and gives file:line evidence. If it is still open, report it as a finding again (in \"findings\" and in the report's Findings list) whose body starts with \"**Masih open:**\", never as a Verified bullet.
+A point of its Suggestions list stays a suggestion: if it is still open, keep it in the report's Suggestions section, never as a finding (not in \"findings\" and not in the Findings list, even as Minor, even if you now think it deserves one), and do not copy the notes about inline marks that the posting step added to that text."
   fi
 fi
 

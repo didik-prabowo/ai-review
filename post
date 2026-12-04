@@ -72,9 +72,12 @@ else
   # become inline comments, the rest go into the body (if the diff cannot be fetched, everything goes into the body)
   bref="$(gh pr view "$pr" --repo "$REPO" --json baseRefName -q .baseRefName </dev/null)"
   valid="$(gh api "repos/$REPO/compare/$bref...$sha" -H 'Accept: application/vnd.github.diff' </dev/null | "$DIR/diff-lines")"
-  inline="$(jq --argjson v "$valid" '[.[]|select(((.path+":"+(.line|tostring)) as $k | $v|index($k)) != null)]' <<<"$findings")"
-  rest="$(jq --argjson v "$valid" '[.[]|select(((.path+":"+(.line|tostring)) as $k | $v|index($k)) == null)]' <<<"$findings")"
-  [ "$(jq length <<<"$rest")" = 0 ] || echo "#$pr: $(jq length <<<"$rest") finding(s) outside the diff: not inline, only in the report" >&2
+  # a finding that repeats a thread of mine that is still unresolved and not fixed is not a second inline comment, only in the report: one within 3 lines of
+  # the thread, or one that says "Masih open:" in a file that has such a thread (an outdated thread has no line to compare with)
+  tdup="$( [ -f "$tf" ] && jq -c --argjson fx "$(jq -c '[.[].id]' <<<"$fixed")" '[.[]|select(.id as $i | $fx | index($i) | not) | {path,line}]' "$tf" || echo '[]' )"
+  inline="$(jq --argjson v "$valid" --argjson d "$tdup" '[.[]|. as $f | select((((.path+":"+(.line|tostring)) as $k | $v|index($k)) != null) and (($d|any(.path == $f.path and (($f.body|test("^(\\*\\*[A-Za-z]+:\\*\\* )?\\*\\*Masih open:\\*\\*")) or (.line != null and ((.line - $f.line)|fabs) <= 3))))|not))]' <<<"$findings")"
+  rest="$(jq --argjson i "$inline" '[.[]|select(. as $f | $i|index($f)|not)]' <<<"$findings")"
+  [ "$(jq length <<<"$rest")" = 0 ] || echo "#$pr: $(jq length <<<"$rest") finding(s) not inline (outside the diff, or a repeat of an open thread), only in the report" >&2
   # mark each bullet of the report's Findings list that is also a comment on its code line ("💬 inline"), matched by its `path:line` (the path may be shorter or longer than the inline one), and say so right
   # under the Findings heading too (the note stays correct when a finding's location is written differently and so gets no mark)
   # how many numbered items the report's Findings list has (the AI may list more than the posted findings: low confidence ones are not posted)
@@ -106,7 +109,7 @@ else
   rid="$(jq -r .node_id <<<"$review")"; rnum="$(jq -r .id <<<"$review")"; url="$(jq -r .html_url <<<"$review")"
 
   jq -c '.[]' <<<"$fixed" | while read -r t; do
-    gh api graphql -f r="$rid" -f t="$(jq -r .id <<<"$t")" -f b="$(jq -r .evidence <<<"$t")" -f query='
+    gh api graphql -f r="$rid" -f t="$(jq -r .id <<<"$t")" -f b="$(jq -r '"**Fixed:** " + (.evidence | sub("^\\**Fixed:\\**:? *"; ""; "i"))' <<<"$t")" -f query='
       mutation($r:ID!,$t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{
         pullRequestReviewId:$r,pullRequestReviewThreadId:$t,body:$b}){comment{id}}}' </dev/null >/dev/null ||
       echo "#$pr: could not reply to thread $(jq -r .id <<<"$t"), going on without that reply" >&2
